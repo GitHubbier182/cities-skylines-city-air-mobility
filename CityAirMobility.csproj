@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="15.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <Configuration Condition=" '$(Configuration)' == '' ">Release</Configuration>
+    <Platform Condition=" '$(Platform)' == '' ">AnyCPU</Platform>
+    <OutputType>Library</OutputType>
+    <RootNamespace>CityAirMobility</RootNamespace>
+    <AssemblyName>CityAirMobility</AssemblyName>
+    <TargetFrameworkVersion>v3.5</TargetFrameworkVersion>
+    <LangVersion>7.3</LangVersion>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <PropertyGroup Condition=" '$(Configuration)' == 'Debug' ">
+    <DebugSymbols>true</DebugSymbols>
+    <DebugType>full</DebugType>
+    <Optimize>false</Optimize>
+    <OutputPath>bin\Debug\</OutputPath>
+  </PropertyGroup>
+
+  <PropertyGroup Condition=" '$(Configuration)' == 'Release' ">
+    <DebugSymbols>false</DebugSymbols>
+    <DebugType>none</DebugType>
+    <Optimize>true</Optimize>
+    <OutputPath>bin\Release\</OutputPath>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <CitiesSkylinesManagedPath Condition=" '$(CitiesSkylinesManagedPath)' == '' and '$(GamePath)' != '' ">$(GamePath)/Resources/Data/Managed</CitiesSkylinesManagedPath>
+    <CitiesHarmonyPath Condition=" '$(CitiesHarmonyPath)' == '' ">$(HOME)/Library/Application Support/Steam/steamapps/workshop/content/255710/2040656402/CitiesHarmony.Harmony.dll</CitiesHarmonyPath>
+  </PropertyGroup>
+
+  <Target Name="ValidateCitiesSkylinesManagedPath" BeforeTargets="ResolveReferences" Condition=" '$(CitiesSkylinesManagedPath)' == '' ">
+    <Error Text="Set CitiesSkylinesManagedPath to the Cities: Skylines Managed directory, or set GamePath to the Cities.app Contents directory." />
+  </Target>
+
+  <Target Name="ValidateCitiesHarmonyPath" BeforeTargets="ResolveReferences" Condition=" !Exists('$(CitiesHarmonyPath)') ">
+    <Error Text="Cities Harmony dependency not found at $(CitiesHarmonyPath). Subscribe to Harmony 2.2.2-0, Workshop item 2040656402, or pass CitiesHarmonyPath." />
+  </Target>
+
+  <ItemGroup>
+    <Reference Include="Assembly-CSharp">
+      <HintPath>$(CitiesSkylinesManagedPath)/Assembly-CSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="ColossalManaged">
+      <HintPath>$(CitiesSkylinesManagedPath)/ColossalManaged.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="ICities">
+      <HintPath>$(CitiesSkylinesManagedPath)/ICities.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine">
+      <HintPath>$(CitiesSkylinesManagedPath)/UnityEngine.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="CitiesHarmony.Harmony">
+      <HintPath>$(CitiesHarmonyPath)</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="PublicBuildVersion.cs" />
+    <Compile Include="src\CityAirMobilityMod.cs" />
+    <Compile Include="src\CityAirMobilityCapacity.cs" />
+    <Compile Include="src\CityAirMobilityScanCoordinator.cs" />
+    <Compile Include="src\CityAirMobilityVehicleRules.cs" />
+    <Compile Include="src\CityAirMobilityVehicleRulesPanel.cs" />
+    <Compile Include="src\EmergencyLandingProgressPanel.cs" />
+    <Compile Include="src\CityAirMobilityPersistence.cs" />
+    <Compile Include="src\CityAirMobility.cs" />
+    <Compile Include="src\AirborneFlightPrimitives.cs" />
+    <Compile Include="src\LandingTrafficController.cs" />
+    <Compile Include="src\AmbulanceFlightController.cs" />
+    <Compile Include="src\ServiceFlightLifecycleDiagnostics.cs" />
+    <Compile Include="src\FlightDiscontinuityDiagnostics.cs" />
+    <Compile Include="src\FlightSessionStatistics.cs" />
+    <Compile Include="src\PrimaryControlRoadLandingResolver.cs" />
+    <Compile Include="src\FlyingCarFlightRegistry.cs" />
+    <Compile Include="src\FlyingCarCollisionAvoidance.cs" />
+    <Compile Include="src\FlyingCarVisuals.cs" />
+    <Compile Include="src\CargoDroneController.cs" />
+    <Compile Include="src\CargoDronePrefab.cs" />
+    <Compile Include="Shared\OneTimeUpdateNoticePanel.cs" />
+    <Compile Include="Shared\ScratchysScanManager.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="descriptor.xml">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+</Project>
