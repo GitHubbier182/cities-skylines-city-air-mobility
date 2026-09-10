@@ -56,7 +56,7 @@ namespace CityAirMobility
                 out ignoredTop);
         }
 
-        public static void ApplyManagedFlightRules(
+        public static bool ApplyManagedFlightRules(
             ushort vehicleId,
             ref Vehicle data,
             Vector3 landingPosition,
@@ -72,19 +72,19 @@ namespace CityAirMobility
             bool blockCurrentStep = false;
             bool rejectNativePosition = false;
 
-            Vector3 buildingAway;
-            float buildingTop;
+            Vector3 rejectedBuildingAway;
+            float rejectedBuildingTop = float.NegativeInfinity;
             if (hasLocalPreviousSafePosition
                 && TryFindBuildingConflict(
                     previousSafePosition,
                     frameData.m_position,
-                    out buildingAway,
-                    out buildingTop))
+                    out rejectedBuildingAway,
+                    out rejectedBuildingTop))
             {
                 blockCurrentStep = true;
                 rejectNativePosition = true;
-                avoidance += buildingAway * 2f;
-                float heightDelta = buildingTop + BuildingVerticalClearance
+                avoidance += rejectedBuildingAway * 2f;
+                float heightDelta = rejectedBuildingTop + BuildingVerticalClearance
                                     - previousSafePosition.y;
                 if (heightDelta > 0f)
                 {
@@ -98,13 +98,15 @@ namespace CityAirMobility
                 ref data,
                 ref frameData,
                 landingPosition);
+            Vector3 lookAheadBuildingAway;
+            float lookAheadBuildingTop;
             if (TryFindBuildingConflict(
                     frameData.m_position,
                     lookAheadEnd,
-                    out buildingAway,
-                    out buildingTop))
+                    out lookAheadBuildingAway,
+                    out lookAheadBuildingTop))
             {
-                avoidance += buildingAway * 2f;
+                avoidance += lookAheadBuildingAway * 2f;
                 bool takingOff =
                     (data.m_flags & Vehicle.Flags.TakingOff) != 0;
                 bool landing =
@@ -114,7 +116,7 @@ namespace CityAirMobility
 
                 if (!landing)
                 {
-                    float heightDelta = buildingTop + BuildingVerticalClearance
+                    float heightDelta = lookAheadBuildingTop + BuildingVerticalClearance
                                         - frameData.m_position.y;
                     if (heightDelta > 0f)
                         requiredVerticalVelocity = Mathf.Max(0.5f, heightDelta * 0.12f);
@@ -195,26 +197,41 @@ namespace CityAirMobility
                 // the native controller can climb out and generate a later
                 // clear continuation without changing its route or target.
                 Vector3 heldPosition = previousSafePosition;
+                float verticalAdvance = 0f;
                 if (nativeCandidatePosition.y > previousSafePosition.y)
+                {
+                    verticalAdvance = nativeCandidatePosition.y
+                                      - previousSafePosition.y;
+                }
+
+                if (verticalAdvance > 0.0001f)
                 {
                     Vector3 verticalCandidate = new Vector3(
                         previousSafePosition.x,
-                        nativeCandidatePosition.y,
+                        previousSafePosition.y + verticalAdvance,
                         previousSafePosition.z);
                     Vector3 ignoredAway;
                     float ignoredTop;
+                    float ignoredTrafficVertical;
                     if (!TryFindBuildingConflict(
                             previousSafePosition,
                             verticalCandidate,
                             out ignoredAway,
-                            out ignoredTop))
+                            out ignoredTop)
+                        && !TryFindAirTrafficConflict(
+                            vehicleId,
+                            verticalCandidate,
+                            Vector3.up * verticalAdvance,
+                            out ignoredAway,
+                            out ignoredTrafficVertical))
                     {
-                        heldPosition.y = nativeCandidatePosition.y;
+                        heldPosition.y = verticalCandidate.y;
                     }
                 }
                 frameData.m_position = heldPosition;
             }
             frameData.m_velocity = velocity;
+            return rejectNativePosition;
         }
 
         private static Vector3 GetLookAheadEnd(

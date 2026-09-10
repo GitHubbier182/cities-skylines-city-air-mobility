@@ -110,11 +110,13 @@ namespace CityAirMobility
             entries.Sort(CompareEntries);
             lock (SyncRoot)
             {
-                Rules.Clear();
+                // Keep saved rules for temporarily unloaded assets, and do
+                // not overwrite a UI edit made while the catalog was built.
                 foreach (KeyValuePair<string, CityAirMobilityVehicleRule> pair
                          in rules)
                 {
-                    Rules.Add(pair.Key, pair.Value);
+                    if (!Rules.ContainsKey(pair.Key))
+                        Rules.Add(pair.Key, pair.Value);
                 }
 
                 Entries.Clear();

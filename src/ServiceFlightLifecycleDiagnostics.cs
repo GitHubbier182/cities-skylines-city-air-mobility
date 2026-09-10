@@ -12,7 +12,7 @@ namespace CityAirMobility
 
     // Observes vanilla-owned service results and proves whether a rejected
     // native post-pickup path belongs to an exact CAM outbound journey. It
-    // never changes vehicle state.
+    // narrows the approved failed-path recovery to an eligible live journey.
     internal static class ServiceFlightLifecycleDiagnostics
     {
         private const int VehicleCapacity =
@@ -168,7 +168,11 @@ namespace CityAirMobility
             ref Vehicle data,
             ServiceFlightCategory category)
         {
-            if (!TryGet(
+            if (!FlyingCarFlightRegistry.LevelActive
+                || (data.m_flags & Vehicle.Flags.Created) == 0
+                || !CityAirMobilitySettings.IsPrimaryFlightControlEnabled(data.Info)
+                || !CityAirMobilityVehicleRules.MayFly(data.Info)
+                || !TryGet(
                     vehicleId,
                     ref data,
                     category,
@@ -181,6 +185,7 @@ namespace CityAirMobility
                     || observation.Stage == PickupObserved
                     || observation.Stage == RejectedReturnPath)
                    && data.m_sourceBuilding != 0
+                   && data.m_sourceBuilding == observation.SourceBuilding
                    && data.m_transferSize
                       > observation.LoadBeforeArrival;
         }
@@ -264,7 +269,8 @@ namespace CityAirMobility
             ref Vehicle data,
             ServiceFlightCategory category)
         {
-            if (!TryGet(
+            if (!HasLoadedOutboundContinuation(vehicleId, ref data, category)
+                || !TryGet(
                     vehicleId,
                     ref data,
                     category,

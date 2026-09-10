@@ -173,7 +173,7 @@ namespace CityAirMobility
 
             UILabel title = AddLabel(
                 _titleBar,
-                "City Air Mobility 1.2.0 — Vehicle flight manager",
+                "City Air Mobility 1.2.5 — Vehicle flight manager",
                 14f,
                 11f,
                 _titleBar.width - 106f,

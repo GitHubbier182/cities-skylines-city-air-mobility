@@ -29,6 +29,11 @@ namespace CityAirMobility
         private static string _maximumShareDraft;
         private static UITextField _maximumCargoDronesField;
         private static string _maximumCargoDronesDraft;
+        private static UIDropDown _minimumDistanceDropdown;
+        private static UICheckBox _advancedDiagnosticsCheckbox;
+        private static readonly List<BoundCheckbox> BoundCategoryCheckboxes =
+            new List<BoundCheckbox>();
+        private static bool _refreshingOptionsUi;
         private static readonly Color32 GridTextTint =
             new Color32(232, 238, 244, 255);
         private static readonly Color32 GridAccentTint =
@@ -44,6 +49,12 @@ namespace CityAirMobility
             public string Tooltip;
             public System.Func<bool> Getter;
             public System.Action<bool> Setter;
+        }
+
+        private sealed class BoundCheckbox
+        {
+            public UICheckBox Control;
+            public System.Func<bool> Getter;
         }
 
         public string Name
@@ -65,6 +76,7 @@ namespace CityAirMobility
         public void OnSettingsUI(UIHelperBase helper)
         {
             CityAirMobilitySettings.EnsureCurrentDefaults();
+            ResetOptionsUiBindings();
             UIHelperBase group = helper.AddGroup(
                 "City Air Mobility");
             UIHelper concrete = group as UIHelper;
@@ -73,25 +85,39 @@ namespace CityAirMobility
                 : concrete.self as UIComponent;
             if (root == null)
             {
+                if (!FlyingCarFlightRegistry.LevelActive)
+                {
+                    group.AddGroup("Load a city to change its CAM options.");
+                    return;
+                }
                 AddGeneralOptions(group, 0f);
                 AddCategoryFallback(group, BuildCategoryOptions());
-                group.AddCheckbox(
+                _advancedDiagnosticsCheckbox = group.AddCheckbox(
                     "Diagnostics — enable advanced logs",
                     CityAirMobilitySettings.AdvancedDiagnostics,
                     delegate(bool value)
                     {
-                        CityAirMobilitySettings.AdvancedDiagnostics = value;
-                    });
+                        if (!_refreshingOptionsUi)
+                            CityAirMobilitySettings.AdvancedDiagnostics = value;
+                    }) as UICheckBox;
                 group.AddButton(
                     "Open vehicle flight manager",
                     CityAirMobilityVehicleRulesPanel.ShowPanelFromOptions);
                 group.AddButton(
                     "View session flight stats",
                     ShowFlightSessionStats);
+                FinishOptionsUiBinding();
                 return;
             }
 
-            AddTwoColumnOptions(root, BuildCategoryOptions());
+            UILabel unavailable = root.AddUIComponent<UILabel>();
+            unavailable.text = "Load a city to change its CAM options.";
+            unavailable.textScale = 0.9f;
+            UIPanel controls = AddTwoColumnOptions(root, BuildCategoryOptions());
+            CityAirMobilitySettingsUiSynchronizer synchronizer =
+                root.gameObject.AddComponent<CityAirMobilitySettingsUiSynchronizer>();
+            synchronizer.Initialize(controls, unavailable);
+            FinishOptionsUiBinding();
         }
 
         private static void AddGeneralOptions(
@@ -103,7 +129,7 @@ namespace CityAirMobility
             _maximumShareField = group.AddTextfield(
                 "Maximum share of passenger cars allowed to fly (1-100%)",
                 _maximumShareDraft,
-                delegate(string value) { _maximumShareDraft = value; },
+                UpdateMaximumFlyingShare,
                 ApplyMaximumFlyingShare) as UITextField;
             if (_maximumShareField != null)
             {
@@ -124,7 +150,7 @@ namespace CityAirMobility
             _maximumCargoDronesField = group.AddTextfield(
                 "Maximum concurrent cargo drones (1-1000)",
                 _maximumCargoDronesDraft,
-                delegate(string value) { _maximumCargoDronesDraft = value; },
+                UpdateMaximumCargoDrones,
                 ApplyMaximumCargoDrones) as UITextField;
             if (_maximumCargoDronesField != null)
             {
@@ -140,15 +166,19 @@ namespace CityAirMobility
                 as UIButton;
             ConfigureOptionButton(applyCargoButton, controlWidth);
 
-            UIDropDown distanceDropdown = group.AddDropdown(
+            _minimumDistanceDropdown = group.AddDropdown(
                 "Minimum passenger-car trip distance",
                 MinimumDistanceOptions,
                 CityAirMobilitySettings.MinimumFlightDistanceIndex,
                 delegate(int index)
                 {
-                    CityAirMobilitySettings.MinimumFlightDistanceIndex = index;
+                    if (!_refreshingOptionsUi)
+                    {
+                        CityAirMobilitySettings.MinimumFlightDistanceIndex =
+                            index;
+                    }
                 }) as UIDropDown;
-            ConfigureLabeledOption(distanceDropdown, controlWidth);
+            ConfigureLabeledOption(_minimumDistanceDropdown, controlWidth);
         }
 
         private static List<CategoryOption> BuildCategoryOptions()
@@ -211,14 +241,19 @@ namespace CityAirMobility
             for (int i = 0; i < options.Count; i++)
             {
                 CategoryOption fallback = options[i];
-                group.AddCheckbox(
+                UICheckBox checkbox = group.AddCheckbox(
                     "Allow " + fallback.Label.ToLowerInvariant() + " flights",
                     fallback.Getter(),
-                    delegate(bool value) { fallback.Setter(value); });
+                    delegate(bool value)
+                    {
+                        if (!_refreshingOptionsUi)
+                            fallback.Setter(value);
+                    }) as UICheckBox;
+                BindCategoryCheckbox(checkbox, fallback);
             }
         }
 
-        private static void AddTwoColumnOptions(
+        private static UIPanel AddTwoColumnOptions(
             UIComponent root,
             List<CategoryOption> options)
         {
@@ -265,6 +300,7 @@ namespace CityAirMobility
                 flightControlsHeight + diagnosticsGap,
                 columnWidth,
                 diagnosticsHeight);
+            return layout;
         }
 
         private static UIPanel AddOptionsColumn(
@@ -349,8 +385,10 @@ namespace CityAirMobility
                     UIComponent component,
                     bool value)
                 {
-                    captured.Setter(value);
+                    if (!_refreshingOptionsUi)
+                        captured.Setter(value);
                 };
+                BindCategoryCheckbox(checkbox, captured);
             }
 
             AddVehicleManagerButton(panel, options.Count, rowWidth);
@@ -394,13 +432,16 @@ namespace CityAirMobility
             label.relativePosition = new Vector3(10f, 0f);
             label.tooltip = tooltip;
 
-            UICheckBox checkbox = row.AddUIComponent<UICheckBox>();
-            checkbox.width = 24f;
-            checkbox.height = 24f;
-            checkbox.relativePosition = new Vector3(rowWidth - 36f, 7f);
-            checkbox.tooltip = tooltip;
+            _advancedDiagnosticsCheckbox =
+                row.AddUIComponent<UICheckBox>();
+            _advancedDiagnosticsCheckbox.width = 24f;
+            _advancedDiagnosticsCheckbox.height = 24f;
+            _advancedDiagnosticsCheckbox.relativePosition =
+                new Vector3(rowWidth - 36f, 7f);
+            _advancedDiagnosticsCheckbox.tooltip = tooltip;
 
-            UISprite uncheckedSprite = checkbox.AddUIComponent<UISprite>();
+            UISprite uncheckedSprite =
+                _advancedDiagnosticsCheckbox.AddUIComponent<UISprite>();
             uncheckedSprite.spriteName = "check-unchecked";
             uncheckedSprite.size = new Vector2(20f, 20f);
             uncheckedSprite.relativePosition = new Vector3(2f, 2f);
@@ -411,14 +452,15 @@ namespace CityAirMobility
             checkedSprite.size = uncheckedSprite.size;
             checkedSprite.relativePosition = Vector3.zero;
 
-            checkbox.checkedBoxObject = checkedSprite;
-            checkbox.isChecked =
+            _advancedDiagnosticsCheckbox.checkedBoxObject = checkedSprite;
+            _advancedDiagnosticsCheckbox.isChecked =
                 CityAirMobilitySettings.AdvancedDiagnostics;
-            checkbox.eventCheckChanged += delegate(
+            _advancedDiagnosticsCheckbox.eventCheckChanged += delegate(
                 UIComponent component,
                 bool value)
             {
-                CityAirMobilitySettings.AdvancedDiagnostics = value;
+                if (!_refreshingOptionsUi)
+                    CityAirMobilitySettings.AdvancedDiagnostics = value;
             };
         }
 
@@ -499,26 +541,44 @@ namespace CityAirMobility
                         return;
                     }
 
-                    FlightSessionSnapshot counts =
-                        FlightSessionStatistics.Capture();
-                    ActiveFlightPopulationSnapshot population =
-                        FlyingCarFlightRegistry.CaptureActivePopulation();
-                    Debug.Log(
-                        "[CityAirMobility] Flight statistics snapshot:"
-                        + " flyingAmbulances=" + population.Ambulance
-                        + " ambulancesInService="
-                        + population.AmbulancesInService
-                        + " flyingPoliceCars=" + population.Police
-                        + " policeCarsInService="
-                        + population.PoliceCarsInService
-                        + " flyingHearses=" + population.Hearse
-                        + " hearsesInService=" + population.HearsesInService
-                        + " flyingPrisonerTransport="
-                        + population.PrisonerTransport
-                        + " prisonerTransportInService="
-                        + population.PrisonerTransportInService + ".");
                     try
                     {
+                        FlightSessionSnapshot counts =
+                            FlightSessionStatistics.Capture();
+                        ActiveFlightPopulationSnapshot population =
+                            FlyingCarFlightRegistry.CaptureActivePopulation();
+                        CargoDroneDispatchSnapshot cargoDispatch =
+                            CargoDroneDispatchContext
+                                .CaptureDiagnosticsSnapshot();
+                        Debug.Log(
+                            "[CityAirMobility] Flight statistics snapshot:"
+                            + " flyingAmbulances=" + population.Ambulance
+                            + " ambulancesInService="
+                            + population.AmbulancesInService
+                            + " flyingPoliceCars=" + population.Police
+                            + " policeCarsInService="
+                            + population.PoliceCarsInService
+                            + " flyingHearses=" + population.Hearse
+                            + " hearsesInService=" + population.HearsesInService
+                            + " flyingPrisonerTransport="
+                            + population.PrisonerTransport
+                            + " prisonerTransportInService="
+                            + population.PrisonerTransportInService
+                            + " cargoAllowed=" + cargoDispatch.Allowed
+                            + " cargoTransfers=" + cargoDispatch.TransferScopes
+                            + " cargoEligibleScopes="
+                            + cargoDispatch.EligibleScopes
+                            + " cargoCreateChecks="
+                            + cargoDispatch.CargoCreationChecks
+                            + " cargoSelected=" + cargoDispatch.Selected
+                            + " cargoRoadDispatchesReserved="
+                            + cargoDispatch.RoadDispatchesReserved
+                            + " createdVehicles="
+                            + cargoDispatch.CreatedVehicles
+                            + " vehicleRecordLimit="
+                            + cargoDispatch.VehicleRecordLimit
+                            + " dedicatedCargoVehicles="
+                            + cargoDispatch.DedicatedVehicles + ".");
                         CityAirMobilityThreading.QueueMainThreadAction(delegate
                         {
                             if (!FlyingCarFlightRegistry.LevelActive
@@ -533,7 +593,10 @@ namespace CityAirMobility
                             try
                             {
                                 ShowFlightStatsMessage(
-                                    BuildFlightStatsMessage(counts, population));
+                                    BuildFlightStatsMessage(
+                                        counts,
+                                        population,
+                                        cargoDispatch));
                             }
                             finally
                             {
@@ -548,7 +611,7 @@ namespace CityAirMobility
                             sessionIdentity);
                         Debug.LogWarning(
                             "[CityAirMobility] Session flight snapshot result"
-                            + " could not be queued: " + exception.Message);
+                            + " could not be captured or queued: " + exception.Message);
                     }
                 });
             }
@@ -564,7 +627,8 @@ namespace CityAirMobility
 
         private static string BuildFlightStatsMessage(
             FlightSessionSnapshot counts,
-            ActiveFlightPopulationSnapshot population)
+            ActiveFlightPopulationSnapshot population,
+            CargoDroneDispatchSnapshot cargoDispatch)
         {
             string message =
                 "Flights started since this city was loaded:\n\n"
@@ -595,6 +659,55 @@ namespace CityAirMobility
                 message += "\nFlights awaiting identity refresh: "
                            + population.Unclassified
                            + " (normally settles after loading)";
+            }
+
+            if (counts.CargoDrone == 0 && population.CargoTotal == 0)
+            {
+                message += "\n\nCargo launch evidence"
+                           + " (since load or the last advanced report):\n\n"
+                           + "Enabled/cap/mode: " + cargoDispatch.Allowed
+                           + " / " + cargoDispatch.MaximumDrones
+                           + " / "
+                           + (cargoDispatch.RecoveryMode
+                               ? "shortage-first"
+                               : "normal")
+                           + "\nTransfers/eligible/create checks/drone/road: "
+                           + cargoDispatch.TransferScopes + " / "
+                           + cargoDispatch.EligibleScopes + " / "
+                           + cargoDispatch.CargoCreationChecks + " / "
+                           + cargoDispatch.Selected + " / "
+                           + cargoDispatch.RoadDispatchesReserved
+                           + "\nVehicle records/dedicated: "
+                           + cargoDispatch.CreatedVehicles + " / "
+                           + cargoDispatch.VehicleRecordLimit + " ; "
+                           + cargoDispatch.DedicatedVehicles + " / "
+                           + cargoDispatch.MaximumDrones
+                           + "\nMatch rejects disabled/invalid/outside/payload/park/recovery/cap/distance: "
+                           + cargoDispatch.RejectedDisabled + " / "
+                           + cargoDispatch.RejectedInvalidMatch + " / "
+                           + cargoDispatch.RejectedOutsideConnection + " / "
+                           + cargoDispatch.RejectedPayload + " / "
+                           + cargoDispatch.RejectedLocalPark + " / "
+                           + cargoDispatch.RejectedRecoveryMode + " / "
+                           + cargoDispatch.RejectedFleetCap + " / "
+                           + cargoDispatch.RejectedOfferDistance
+                           + "\nCreation rejects context/consumed/reason/prefab/building: "
+                           + cargoDispatch.RejectedNoEligibleContext + " / "
+                           + cargoDispatch.RejectedConsumedContext + " / "
+                           + cargoDispatch.RejectedReasonMismatch + " / "
+                           + cargoDispatch.RejectedPrefabUnavailable + " / "
+                           + cargoDispatch.RejectedBuildingUnavailable
+                           + "\nFlight rejects source/target/distance/landing/runtime: "
+                           + cargoDispatch.RejectedSourceLaunch + " / "
+                           + cargoDispatch.RejectedTargetEndpoint + " / "
+                           + cargoDispatch.RejectedExactDistance + " / "
+                           + cargoDispatch.RejectedTargetLandingSearch + " / "
+                           + cargoDispatch.RejectedNativeFlightRuntime
+                           + "\nLanding candidate rejects column/ground/reservation: "
+                           + cargoDispatch.TargetCandidateColumnReject + " / "
+                           + cargoDispatch.TargetCandidateGroundReject + " / "
+                           + cargoDispatch
+                               .TargetCandidateReservationReject;
             }
             return message
                    + "\n\nFlying total: " + population.Total
@@ -673,6 +786,126 @@ namespace CityAirMobility
             button.width = availableWidth;
         }
 
+        private static void ResetOptionsUiBindings()
+        {
+            _maximumShareField = null;
+            _maximumCargoDronesField = null;
+            _minimumDistanceDropdown = null;
+            _advancedDiagnosticsCheckbox = null;
+            BoundCategoryCheckboxes.Clear();
+        }
+
+        private static void BindCategoryCheckbox(
+            UICheckBox checkbox,
+            CategoryOption option)
+        {
+            if (checkbox == null || option == null)
+                return;
+            BoundCategoryCheckboxes.Add(new BoundCheckbox
+            {
+                Control = checkbox,
+                Getter = option.Getter
+            });
+        }
+
+        private static void FinishOptionsUiBinding()
+        {
+            RefreshOptionsUiFromSettings();
+
+        }
+
+        internal static void RefreshOptionsUiFromSettings(bool force = false)
+        {
+            if (_refreshingOptionsUi)
+                return;
+
+            _refreshingOptionsUi = true;
+            try
+            {
+                string maximumShare =
+                    CityAirMobilitySettings.MaximumFlyingSharePercent.ToString(
+                        CultureInfo.InvariantCulture);
+                if (_maximumShareField != null
+                    && (force || !_maximumShareField.hasFocus)
+                    && _maximumShareField.text != maximumShare)
+                {
+                    _maximumShareField.text = maximumShare;
+                }
+                if (_maximumShareField == null
+                    || force || !_maximumShareField.hasFocus)
+                {
+                    _maximumShareDraft = maximumShare;
+                }
+
+                string maximumCargo =
+                    CityAirMobilitySettings.MaximumCargoDrones.ToString(
+                        CultureInfo.InvariantCulture);
+                if (_maximumCargoDronesField != null
+                    && (force || !_maximumCargoDronesField.hasFocus)
+                    && _maximumCargoDronesField.text != maximumCargo)
+                {
+                    _maximumCargoDronesField.text = maximumCargo;
+                }
+                if (_maximumCargoDronesField == null
+                    || force || !_maximumCargoDronesField.hasFocus)
+                {
+                    _maximumCargoDronesDraft = maximumCargo;
+                }
+
+                int minimumDistanceIndex =
+                    CityAirMobilitySettings.MinimumFlightDistanceIndex;
+                if (_minimumDistanceDropdown != null
+                    && _minimumDistanceDropdown.selectedIndex
+                       != minimumDistanceIndex)
+                {
+                    _minimumDistanceDropdown.selectedIndex =
+                        minimumDistanceIndex;
+                }
+
+                for (int i = 0; i < BoundCategoryCheckboxes.Count; i++)
+                {
+                    BoundCheckbox binding = BoundCategoryCheckboxes[i];
+                    if (binding.Control != null
+                        && binding.Getter != null
+                        && binding.Control.isChecked != binding.Getter())
+                    {
+                        binding.Control.isChecked = binding.Getter();
+                    }
+                }
+
+                if (_advancedDiagnosticsCheckbox != null
+                    && _advancedDiagnosticsCheckbox.isChecked
+                       != CityAirMobilitySettings.AdvancedDiagnostics)
+                {
+                    _advancedDiagnosticsCheckbox.isChecked =
+                        CityAirMobilitySettings.AdvancedDiagnostics;
+                }
+            }
+            finally
+            {
+                _refreshingOptionsUi = false;
+            }
+        }
+
+        private static void UpdateMaximumFlyingShare(string value)
+        {
+            if (_refreshingOptionsUi)
+                return;
+            _maximumShareDraft = value;
+            int percentage;
+            if (!int.TryParse(
+                    (value ?? string.Empty).Trim(),
+                    NumberStyles.Integer,
+                    CultureInfo.InvariantCulture,
+                    out percentage))
+            {
+                return;
+            }
+
+            if (percentage >= 1 && percentage <= 100)
+                CityAirMobilitySettings.MaximumFlyingSharePercent = percentage;
+        }
+
         private static void ApplyMaximumFlyingShare(string value)
         {
             int percentage;
@@ -691,6 +924,25 @@ namespace CityAirMobility
                 1,
                 100);
             RestoreMaximumFlyingShareField();
+        }
+
+        private static void UpdateMaximumCargoDrones(string value)
+        {
+            if (_refreshingOptionsUi)
+                return;
+            _maximumCargoDronesDraft = value;
+            int maximum;
+            if (!int.TryParse(
+                    (value ?? string.Empty).Trim(),
+                    NumberStyles.Integer,
+                    CultureInfo.InvariantCulture,
+                    out maximum))
+            {
+                return;
+            }
+
+            if (maximum >= 1 && maximum <= 1000)
+                CityAirMobilitySettings.MaximumCargoDrones = maximum;
         }
 
         private static void RestoreMaximumFlyingShareField()
@@ -727,6 +979,34 @@ namespace CityAirMobility
                 CultureInfo.InvariantCulture);
             if (_maximumCargoDronesField != null)
                 _maximumCargoDronesField.text = _maximumCargoDronesDraft;
+        }
+    }
+
+    internal sealed class CityAirMobilitySettingsUiSynchronizer
+        : MonoBehaviour
+    {
+        private UIComponent _controls;
+        private UIComponent _unavailable;
+
+        internal void Initialize(UIComponent controls, UIComponent unavailable)
+        {
+            _controls = controls;
+            _unavailable = unavailable;
+            Update();
+        }
+
+        private void Update()
+        {
+            bool cityLoaded = FlyingCarFlightRegistry.LevelActive;
+            if (_controls != null)
+            {
+                _controls.isEnabled = cityLoaded;
+                _controls.isVisible = cityLoaded;
+            }
+            if (_unavailable != null)
+                _unavailable.isVisible = !cityLoaded;
+            if (cityLoaded)
+                CityAirMobilityMod.RefreshOptionsUiFromSettings();
         }
     }
 
@@ -963,6 +1243,8 @@ namespace CityAirMobility
             _allowHearses = false;
             _allowPrisonerTransport = false;
             _allowCargoDrones = true;
+            // A city without a CAM record receives every default, including
+            // diagnostics; a valid city record restores its own choice later.
             _advancedDiagnostics = false;
             _maximumCargoDrones = DefaultMaximumCargoDrones;
             _minimumFlightDistance = DefaultMinimumDistance;
@@ -986,16 +1268,36 @@ namespace CityAirMobility
 
         public static void ReadPersistentState(BinaryReader reader)
         {
-            _enabled = reader.ReadBoolean();
-            _allowAmbulances = reader.ReadBoolean();
-            _allowPoliceCars = reader.ReadBoolean();
-            _allowHearses = reader.ReadBoolean();
-            _allowPrisonerTransport = reader.ReadBoolean();
-            _allowCargoDrones = reader.ReadBoolean();
-            _advancedDiagnostics = reader.ReadBoolean();
-            _maximumCargoDrones = reader.ReadInt32();
-            _minimumFlightDistance = reader.ReadInt32();
-            _maximumFlyingSharePercent = reader.ReadInt32();
+            ReadPersistentState(reader, true);
+        }
+
+        public static void ReadPersistentState(
+            BinaryReader reader,
+            bool apply)
+        {
+            bool enabled = reader.ReadBoolean();
+            bool allowAmbulances = reader.ReadBoolean();
+            bool allowPoliceCars = reader.ReadBoolean();
+            bool allowHearses = reader.ReadBoolean();
+            bool allowPrisonerTransport = reader.ReadBoolean();
+            bool allowCargoDrones = reader.ReadBoolean();
+            bool advancedDiagnostics = reader.ReadBoolean();
+            int maximumCargoDrones = reader.ReadInt32();
+            int minimumFlightDistance = reader.ReadInt32();
+            int maximumFlyingSharePercent = reader.ReadInt32();
+            if (!apply)
+                return;
+
+            _enabled = enabled;
+            _allowAmbulances = allowAmbulances;
+            _allowPoliceCars = allowPoliceCars;
+            _allowHearses = allowHearses;
+            _allowPrisonerTransport = allowPrisonerTransport;
+            _allowCargoDrones = allowCargoDrones;
+            _advancedDiagnostics = advancedDiagnostics;
+            _maximumCargoDrones = maximumCargoDrones;
+            _minimumFlightDistance = minimumFlightDistance;
+            _maximumFlyingSharePercent = maximumFlyingSharePercent;
             EnsureCurrentDefaults();
         }
     }
@@ -1047,18 +1349,19 @@ namespace CityAirMobility
     {
         private static readonly ReleaseNoticeContent ReleaseNotice = new ReleaseNoticeContent(
             "CityAirMobility.ShownReleaseNoticeId",
-            "v1.2.4",
-            "City Air Mobility 1.2.4",
-            "Flight controls are authoritative",
-            "New since the released v1.2.3:",
+            "v1.2.5",
+            "City Air Mobility 1.2.5",
+            "Smoother fleet discovery and cargo flights",
+            "New since the released v1.2.4:",
             "CAM",
             new[]
             {
-                "Turning off a flight category now lands every active and restored vehicle in that category instead of letting it continue flying.",
-                "Road vehicles divert to their nearest compatible road point and return to their normal vehicle AI.",
-                "Cargo flights already underway finish only their current delivery or return, then retire without collecting more cargo.",
-                "Every fresh, retained-return and cargo-continuation entry point now rechecks its primary flight control before take-off.",
-                "A shutdown audit also recovers podless recordless airborne road vehicles.",
+                "Faster restoration of saved flights.",
+                "Smoother cargo flights with vertical take-off and roadside landing.",
+                "Stalled drones land safely before being removed.",
+                "Delivery drones operate alongside ordinary vans and lorries.",
+                "City options restore correctly and stay synchronized with Options.",
+                "Improved drone selection and delivery information.",
                 "Under the hood improvements & fixes."
             },
             true,
@@ -1138,6 +1441,9 @@ namespace CityAirMobility
             FlyingCarFlightRegistry.BeginLevel();
             bool restoredState =
                 CityAirMobilitySerializableData.RestorePendingState();
+            // Cached Options controls may retain keyboard focus and an old
+            // draft across cities. Replace that draft under the binding guard.
+            CityAirMobilityMod.RefreshOptionsUiFromSettings(true);
             CityAirMobilityVehicleRules.RebuildCatalog();
             if (restoredState
                 && CityAirMobilitySettings.HasDisabledPrimaryFlightControl)
@@ -1166,6 +1472,7 @@ namespace CityAirMobility
 
         private void FailLevelActivation(string reason)
         {
+            CityAirMobilitySerializableData.DiscardPendingState();
             EmergencyLandingProgressController.Shutdown();
             CityAirMobilityScanCoordinator.Shutdown();
             CityAirMobilityHarmony.Unpatch();
@@ -1177,6 +1484,7 @@ namespace CityAirMobility
             FlyingCarVisuals.Release();
             CityAirMobilitySettings.ResetForLevel();
             CityAirMobilityVehicleRules.ResetForLevel();
+            CityAirMobilityMod.RefreshOptionsUiFromSettings(true);
             if (_root != null)
             {
                 Object.Destroy(_root);
@@ -1192,6 +1500,7 @@ namespace CityAirMobility
 
         public override void OnLevelUnloading()
         {
+            CityAirMobilitySerializableData.DiscardPendingState();
             OneTimeUpdateNoticePanel.DestroyInstance();
             CityAirMobilityVehicleRulesPanel.DestroyInstance();
             EmergencyLandingProgressController.Shutdown();
@@ -1207,6 +1516,7 @@ namespace CityAirMobility
             FlyingCarVisuals.Release();
             CityAirMobilitySettings.ResetForLevel();
             CityAirMobilityVehicleRules.ResetForLevel();
+            CityAirMobilityMod.RefreshOptionsUiFromSettings(true);
             if (_root != null)
             {
                 Object.Destroy(_root);

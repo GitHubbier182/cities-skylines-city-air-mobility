@@ -152,14 +152,17 @@ namespace CityAirMobility
                     + managerException);
             }
 
+            if (!ReferenceEquals(_activeFleetScan, scan))
+                return;
+            _activeFleetScanTicket = null;
+            bool completed = false;
             try
             {
-                while (!scan.Step())
-                {
-                }
+                completed = scan.Step();
             }
             catch (Exception exception)
             {
+                completed = true;
                 Debug.LogError(
                     "[CityAirMobility] Ambulance-fleet local fallback"
                     + " failed: "
@@ -167,7 +170,7 @@ namespace CityAirMobility
             }
             finally
             {
-                if (ReferenceEquals(_activeFleetScan, scan))
+                if (completed && ReferenceEquals(_activeFleetScan, scan))
                 {
                     _activeFleetScan = null;
                     _activeFleetScanTicket = null;
@@ -313,7 +316,6 @@ namespace CityAirMobility
                 AirborneFlightPrimitives.GetFlightProfile(
                     data.Info,
                     data.m_flags);
-            _adapter.SetCargoDrone(false);
             UniversalFlyingCarController
                 .PrepareLiveRotationForSimulation(ref data);
             _adapter.RunFlightStep(
@@ -364,7 +366,6 @@ namespace CityAirMobility
                 AirborneFlightPrimitives.GetFlightProfile(
                     data.Info,
                     data.m_flags);
-            _adapter.SetCargoDrone(false);
             _adapter.UpdateFlightFrame(
                 vehicleId,
                 ref data,
@@ -602,7 +603,6 @@ namespace CityAirMobility
                 _adapter.m_info =
                     AirborneFlightPrimitives.GetTakeoffProfile(
                         data.Info);
-                _adapter.SetCargoDrone(false);
                 if (!_adapter.BeginFlight(
                         vehicleId,
                         ref data,

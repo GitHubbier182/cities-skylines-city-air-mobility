@@ -91,6 +91,12 @@ namespace CityAirMobility
                 ref data);
         }
 
+        public static void HoldAtCurrentAirbornePose(ref Vehicle data)
+        {
+            UniversalFlyingCarController.HoldAtCurrentAirbornePose(
+                ref data);
+        }
+
         public static void StabilizeGroundedFrame(ref Vehicle data)
         {
             UniversalFlyingCarController.StabilizeLandingHandoff(

@@ -48,8 +48,10 @@ namespace CityAirMobility
 
             _hasObservationFrame = true;
             _lastObservationFrame = currentFrame;
+            var cancellationDetails = CityAirMobilitySettings.AdvancedDiagnostics
+                ? new System.Text.StringBuilder() : null;
             ActiveFlightPopulationSnapshot population =
-                FlyingCarFlightRegistry.CaptureActivePopulation();
+                FlyingCarFlightRegistry.CaptureActivePopulation(cancellationDetails);
             int remaining = CountAffectedFlights(population);
             if (remaining > _maximumAffectedFlights)
                 _maximumAffectedFlights = remaining;
@@ -57,6 +59,19 @@ namespace CityAirMobility
             int generation = _generation;
             bool auditComplete =
                 UniversalFlyingCarController.RecordlessOrphanGateComplete;
+            if (cancellationDetails != null)
+                CityAirMobilityDiagnostics.Advanced(
+                "[CityAirMobility] Shutdown progress utc="
+                + System.DateTime.UtcNow.ToString("o")
+                + " frame=" + currentFrame + " remaining=" + remaining
+                + " auditComplete=" + auditComplete
+                + " passengers=" + population.Passenger
+                + " ambulances=" + population.Ambulance
+                + " police=" + population.Police
+                + " hearses=" + population.Hearse
+                + " prisoners=" + population.PrisonerTransport
+                + " cargo=" + population.CargoTotal
+                + cancellationDetails.ToString());
             if (remaining == 0 && auditComplete)
             {
                 _active = false;

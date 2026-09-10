@@ -24,6 +24,21 @@ namespace CityAirMobility
                 ref data,
                 false,
                 Vector3.zero,
+                false,
+                out destination);
+        }
+
+        internal static bool TryResolveCargoAbort(
+            ushort vehicleId,
+            ref Vehicle data,
+            out Vector3 destination)
+        {
+            return TryResolveCore(
+                vehicleId,
+                ref data,
+                false,
+                Vector3.zero,
+                true,
                 out destination);
         }
 
@@ -38,6 +53,7 @@ namespace CityAirMobility
                 ref data,
                 true,
                 currentDestination,
+                false,
                 out destination);
         }
 
@@ -46,6 +62,7 @@ namespace CityAirMobility
             ref Vehicle data,
             bool excludeCurrentDestination,
             Vector3 currentDestination,
+            bool requireClearCargoRecoveryPath,
             out Vector3 destination)
         {
             destination = Vector3.zero;
@@ -144,6 +161,7 @@ namespace CityAirMobility
                         terrainManager,
                         excludeCurrentDestination,
                         currentDestination,
+                        requireClearCargoRecoveryPath,
                         ref found,
                         ref nearestSqr,
                         ref destination);
@@ -155,6 +173,7 @@ namespace CityAirMobility
                         terrainManager,
                         excludeCurrentDestination,
                         currentDestination,
+                        requireClearCargoRecoveryPath,
                         ref found,
                         ref nearestSqr,
                         ref destination);
@@ -196,6 +215,7 @@ namespace CityAirMobility
             TerrainManager terrain,
             bool excludeCurrentDestination,
             Vector3 currentDestination,
+            bool requireClearCargoRecoveryPath,
             ref bool found,
             ref float nearestSqr,
             ref Vector3 destination)
@@ -223,6 +243,31 @@ namespace CityAirMobility
             float distanceSqr = (candidate - origin).sqrMagnitude;
             if (distanceSqr >= nearestSqr)
                 return;
+
+            // Surface support and a free CAM reservation do not establish
+            // that the complete vehicle fits among live road traffic. Use
+            // the same body/yaw proof as descent admission before committing
+            // either the first shutdown terminal or a replacement.
+            if (!UniversalFlyingCarController.IsLandingPositionClear(
+                    vehicleId,
+                    candidate))
+            {
+                return;
+            }
+
+            if (requireClearCargoRecoveryPath
+                && (!CargoDroneController.IsGroundTouchdownClear(
+                        vehicleId,
+                        candidate)
+                    || !FlyingCarCollisionAvoidance.IsVerticalColumnClear(
+                        candidate)
+                    || !FlyingCarCollisionAvoidance.IsCruiseCorridorClear(
+                        origin,
+                        candidate,
+                        origin.y)))
+            {
+                return;
+            }
 
             found = true;
             nearestSqr = distanceSqr;

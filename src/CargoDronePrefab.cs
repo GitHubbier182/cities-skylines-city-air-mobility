@@ -20,9 +20,46 @@ namespace CityAirMobility
         public bool PriorityDelivery;
     }
 
-    internal struct CargoDroneDispatchScope
+    internal sealed class CargoDroneDispatchScope
     {
         public CargoDroneDispatchIntent Previous;
+        public bool Closed;
+    }
+
+    internal struct CargoDroneDispatchSnapshot
+    {
+        public bool Allowed;
+        public bool RecoveryMode;
+        public int MaximumDrones;
+        public int CreatedVehicles;
+        public int VehicleRecordLimit;
+        public int DedicatedVehicles;
+        public int TransferScopes;
+        public int EligibleScopes;
+        public int CargoCreationChecks;
+        public int Selected;
+        public int RoadDispatchesReserved;
+        public int RejectedDisabled;
+        public int RejectedInvalidMatch;
+        public int RejectedOutsideConnection;
+        public int RejectedPayload;
+        public int RejectedLocalPark;
+        public int RejectedRecoveryMode;
+        public int RejectedFleetCap;
+        public int RejectedOfferDistance;
+        public int RejectedNoEligibleContext;
+        public int RejectedConsumedContext;
+        public int RejectedReasonMismatch;
+        public int RejectedPrefabUnavailable;
+        public int RejectedBuildingUnavailable;
+        public int RejectedSourceLaunch;
+        public int RejectedTargetEndpoint;
+        public int RejectedExactDistance;
+        public int RejectedTargetLandingSearch;
+        public int RejectedNativeFlightRuntime;
+        public int TargetCandidateColumnReject;
+        public int TargetCandidateGroundReject;
+        public int TargetCandidateReservationReject;
     }
 
     internal static class CargoDronePriorityService
@@ -157,6 +194,7 @@ namespace CityAirMobility
         }
 
         private const float MinimumFlightDistance = 1f;
+        private const int DroneSelectionsBeforeRoadDispatch = 4;
         private const uint DiagnosticsIntervalMask = 2047u;
         private static readonly float[] ClearanceDistances =
         {
@@ -201,6 +239,8 @@ namespace CityAirMobility
         private static int _eligibleScopes;
         private static int _cargoCreationChecks;
         private static int _selected;
+        private static int _roadDispatchesReserved;
+        private static int _consecutiveDroneSelections;
         private static int _disabled;
         private static int _invalidMatch;
         private static int _outsideConnection;
@@ -218,7 +258,7 @@ namespace CityAirMobility
         private static int _targetEndpoint;
         private static int _exactDistance;
         private static int _targetColumn;
-        private static int _lowerCorridor;
+        private static int _nativeFlightRuntimeUnavailable;
         private static int _releasedTargetAxisFallback;
         private static int _roadMarginTargetFallback;
         private static int _targetCandidateColumnReject;
@@ -237,6 +277,7 @@ namespace CityAirMobility
             CargoDronePriorityService.ResetForLevel();
             LandingZoneCandidates.Clear();
             ResetWindow();
+            _consecutiveDroneSelections = 0;
             _diagnosticsReported = false;
         }
 
@@ -331,6 +372,12 @@ namespace CityAirMobility
 
         public static void End(CargoDroneDispatchScope scope)
         {
+            // Both the postfix and finalizer close the same invocation. A
+            // second restore could revive a parent match already consumed by
+            // another postfix between these two callbacks.
+            if (scope == null || scope.Closed)
+                return;
+            scope.Closed = true;
             _current = scope.Previous;
         }
 
@@ -452,9 +499,15 @@ namespace CityAirMobility
                 return false;
             }
 
+            // The native access point is only an input to the bounded
+            // touchdown resolver. Once that resolver accepts a concrete
+            // surface position, every flight-geometry gate must use that
+            // same reserved point; validating a corridor to the raw access
+            // and then steering to the resolved touchdown can leave the
+            // unvalidated final approach crossing the target building.
             float exactDistance = Vector3.Distance(
                 launchPosition,
-                destination);
+                finalTouchdown);
             if (exactDistance < MinimumFlightDistance)
             {
                 Increment(ref _exactDistance);
@@ -464,10 +517,26 @@ namespace CityAirMobility
             if (!CargoDroneController.TryResolveFlightAltitude(
                     0,
                     launchPosition,
-                    destination,
+                    finalTouchdown,
                     out altitudeOffset))
             {
-                Increment(ref _lowerCorridor);
+                Increment(ref _nativeFlightRuntimeUnavailable);
+                return false;
+            }
+
+            // A successful drone proof must not monopolize ordinary local
+            // freight. Consume every fifth otherwise-drone-capable creation
+            // as an unchanged vanilla road dispatch. This preserves one
+            // matched cargo transaction and lets the source building's
+            // original CargoTruckAI create, load, route and release its van or
+            // lorry without duplicating or fabricating material.
+            if (_consecutiveDroneSelections
+                >= DroneSelectionsBeforeRoadDispatch)
+            {
+                intent.Consumed = true;
+                _current = intent;
+                _consecutiveDroneSelections = 0;
+                Increment(ref _roadDispatchesReserved);
                 return false;
             }
 
@@ -479,6 +548,8 @@ namespace CityAirMobility
             targetBuilding = intent.TargetBuilding;
             payload = intent.Payload;
             Increment(ref _selected);
+            if (_consecutiveDroneSelections < int.MaxValue)
+                _consecutiveDroneSelections++;
             return true;
         }
 
@@ -494,12 +565,20 @@ namespace CityAirMobility
                 return;
             }
 
+            // Keep the already-maintained gate evidence intact so the player
+            // can request it through the session snapshot without enabling
+            // periodic advanced diagnostics.
+            if (!CityAirMobilitySettings.AdvancedDiagnostics)
+                return;
+
             _diagnosticsReported = true;
             CityAirMobilityDiagnostics.Advanced("[CityAirMobility] Cargo-drone dispatch gates"
                       + " transfers=" + _transferScopes
                       + " eligibleScopes=" + _eligibleScopes
                       + " cargoCreateChecks=" + _cargoCreationChecks
                       + " selected=" + _selected
+                      + " roadDispatchesReserved="
+                      + _roadDispatchesReserved
                       + " rejectedDisabled=" + _disabled
                       + " rejectedInvalidMatch=" + _invalidMatch
                       + " rejectedOutsideConnection=" + _outsideConnection
@@ -517,7 +596,8 @@ namespace CityAirMobility
                       + " rejectedTargetEndpoint=" + _targetEndpoint
                       + " rejectedExactDistance=" + _exactDistance
                       + " rejectedTargetLandingSearch=" + _targetColumn
-                      + " rejectedSeparatedCorridors=" + _lowerCorridor
+                      + " rejectedNativeFlightRuntime="
+                      + _nativeFlightRuntimeUnavailable
                       + " releasedV1TargetAxisFallback="
                       + _releasedTargetAxisFallback
                       + " roadMarginTargetFallback="
@@ -539,6 +619,71 @@ namespace CityAirMobility
             ResetWindow();
         }
 
+        public static CargoDroneDispatchSnapshot CaptureDiagnosticsSnapshot()
+        {
+            CargoDroneDispatchSnapshot snapshot =
+                new CargoDroneDispatchSnapshot
+                {
+                    Allowed = CityAirMobilitySettings.AllowCargoDrones,
+                    RecoveryMode = CargoDronePriorityService.RecoveryMode,
+                    MaximumDrones =
+                        CityAirMobilitySettings.MaximumCargoDrones,
+                    TransferScopes = _transferScopes,
+                    EligibleScopes = _eligibleScopes,
+                    CargoCreationChecks = _cargoCreationChecks,
+                    Selected = _selected,
+                    RoadDispatchesReserved = _roadDispatchesReserved,
+                    RejectedDisabled = _disabled,
+                    RejectedInvalidMatch = _invalidMatch,
+                    RejectedOutsideConnection = _outsideConnection,
+                    RejectedPayload = _payload,
+                    RejectedLocalPark = _localPark,
+                    RejectedRecoveryMode = _recoveryMode,
+                    RejectedFleetCap = _fleetCap,
+                    RejectedOfferDistance = _offerDistance,
+                    RejectedNoEligibleContext = _noEligibleContext,
+                    RejectedConsumedContext = _consumedContext,
+                    RejectedReasonMismatch = _reasonMismatch,
+                    RejectedPrefabUnavailable = _prefabUnavailable,
+                    RejectedBuildingUnavailable = _buildingUnavailable,
+                    RejectedSourceLaunch = _sourceLaunch,
+                    RejectedTargetEndpoint = _targetEndpoint,
+                    RejectedExactDistance = _exactDistance,
+                    RejectedTargetLandingSearch = _targetColumn,
+                    RejectedNativeFlightRuntime =
+                        _nativeFlightRuntimeUnavailable,
+                    TargetCandidateColumnReject =
+                        _targetCandidateColumnReject,
+                    TargetCandidateGroundReject =
+                        _targetCandidateGroundReject,
+                    TargetCandidateReservationReject =
+                        _targetCandidateReservationReject
+                };
+
+            VehicleManager manager = VehicleManager.instance;
+            if (manager == null)
+                return snapshot;
+
+            int limit = CityAirMobilityCapacity.GetUShortBufferLimit(
+                manager.m_vehicles.m_size,
+                manager.m_vehicles.m_buffer.Length);
+            snapshot.VehicleRecordLimit = Math.Max(0, limit - 1);
+            for (int vehicleIndex = 1;
+                 vehicleIndex < limit;
+                 vehicleIndex++)
+            {
+                ref Vehicle data =
+                    ref manager.m_vehicles.m_buffer[vehicleIndex];
+                if ((data.m_flags & Vehicle.Flags.Created) == 0)
+                    continue;
+
+                snapshot.CreatedVehicles++;
+                if (CargoDronePrefab.IsDedicated(data.Info))
+                    snapshot.DedicatedVehicles++;
+            }
+            return snapshot;
+        }
+
         private static void Increment(ref int counter)
         {
             if (counter < int.MaxValue)
@@ -551,6 +696,7 @@ namespace CityAirMobility
             _eligibleScopes = 0;
             _cargoCreationChecks = 0;
             _selected = 0;
+            _roadDispatchesReserved = 0;
             _disabled = 0;
             _invalidMatch = 0;
             _outsideConnection = 0;
@@ -568,7 +714,7 @@ namespace CityAirMobility
             _targetEndpoint = 0;
             _exactDistance = 0;
             _targetColumn = 0;
-            _lowerCorridor = 0;
+            _nativeFlightRuntimeUnavailable = 0;
             _releasedTargetAxisFallback = 0;
             _roadMarginTargetFallback = 0;
             _targetCandidateColumnReject = 0;
@@ -708,6 +854,9 @@ namespace CityAirMobility
                     nativeAccess.y,
                     TerrainManager.instance,
                     out entryPosition)
+                && CargoDroneController.IsGroundTouchdownClear(
+                    landingVehicleId,
+                    entryPosition)
                 && !FlyingCarFlightRegistry.IsLandingReserved(
                     entryPosition,
                     landingVehicleId))
@@ -2333,7 +2482,10 @@ namespace CityAirMobility
 
         private static void CopyInstanceFields(object source, object target)
         {
-            Type type = source.GetType();
+            // A source prefab may use a modded CargoTruckAI subclass. Its
+            // private extension fields do not belong to our dedicated AI;
+            // retain the inherited native cargo configuration only.
+            Type type = typeof(CargoTruckAI);
             while (type != null && type != typeof(MonoBehaviour))
             {
                 FieldInfo[] fields = type.GetFields(
@@ -2534,14 +2686,29 @@ namespace CityAirMobility
                 return;
             }
 
-            if (CargoDroneController.MustWaitForFlight(
-                    vehicleID,
-                    ref data))
-            {
-                return;
-            }
-
+            // The physical-frame override below prevents road movement.
+            // Do not suppress the outer native lifecycle: CarAI must consume
+            // ready/failed paths, invoke TrySpawn and perform its own cleanup
+            // when this dedicated AI cannot accept a launch. Otherwise an
+            // unspawned drone can retain WaitingPath forever on a ready path.
+            Vehicle.Flags previousFlags = data.m_flags;
+            uint previousPath = data.m_path;
+            ushort previousSource = data.m_sourceBuilding;
+            ushort previousTarget = data.m_targetBuilding;
             base.SimulationStep(vehicleID, ref data, physicsLodRefPos);
+            if ((previousFlags & Vehicle.Flags.WaitingPath) != 0
+                && (previousFlags & Vehicle.Flags.Spawned) == 0
+                && (previousFlags != data.m_flags || previousPath != data.m_path))
+            {
+                CityAirMobilityDiagnostics.Advanced(
+                    "[CityAirMobility] Native cargo launch boundary vehicle="
+                    + vehicleID + " source=" + previousSource
+                    + " target=" + previousTarget
+                    + " flagsBefore=" + previousFlags
+                    + " flagsAfter=" + data.m_flags
+                    + " pathBefore=" + previousPath
+                    + " pathAfter=" + data.m_path + ".");
+            }
         }
 
         public override void SimulationStep(
@@ -2575,11 +2742,131 @@ namespace CityAirMobility
         private CityServiceVehicleWorldInfoPanel _panel;
         private UITextField _nameField;
         private UILabel _typeLabel;
+        private InstanceID _followedDrone;
+        private VehicleInfo _followedPrefab;
+
+        private static void ReleaseDroneCameraAtCurrentHeight(CameraController camera)
+        {
+            // Clearing an airborne target changes vanilla's height reference
+            // to terrain. Rebase its ordinary zoom/pivot once, otherwise the
+            // close follow zoom pulls the released camera down to road level.
+            Vector3 worldPosition = camera.transform.position;
+            Vector2 viewAngle = camera.m_currentAngle;
+            Quaternion rotation = Quaternion.AngleAxis(viewAngle.x, Vector3.up)
+                * Quaternion.AngleAxis(viewAngle.y, Vector3.right);
+            Vector3 forward = rotation * Vector3.forward;
+            Vector3 pivot = camera.m_currentPosition;
+            float size = camera.m_currentSize;
+            float terrainHeight = camera.m_currentHeight;
+            TerrainManager terrain = TerrainManager.instance;
+            if (terrain != null && camera.m_camera != null
+                && camera.m_maxDistance > 0f && -forward.y > 0.01f)
+            {
+                float fieldScale = Mathf.Tan(
+                    camera.m_camera.fieldOfView * Mathf.Deg2Rad);
+                if (fieldScale > 0.001f)
+                {
+                    // Solve the native terrain-relative view at the current
+                    // rendered world pose. Bounded refinement also handles
+                    // terrain changes as the free-camera pivot moves ahead.
+                    for (int iteration = 0; iteration < 16; iteration++)
+                    {
+                        terrainHeight = terrain.SampleRawHeightSmoothWithWater(
+                            pivot, true, 2f);
+                        float distanceScale = Mathf.Max(0f,
+                            1f - terrainHeight / camera.m_maxDistance) / fieldScale;
+                        float distance = size * distanceScale;
+                        Vector3 rawCamera = worldPosition;
+                        float offset = CameraController.CalculateCameraHeightOffset(
+                            rawCamera, Mathf.Max(1f, distance));
+                        float denominator = 0.05f - forward.y * distanceScale;
+                        size = Mathf.Clamp(
+                            (worldPosition.y - terrainHeight
+                                - camera.m_minDistance * 0.25f - 2f * offset)
+                                / denominator,
+                            camera.m_minDistance, camera.m_maxDistance);
+                        distance = size * distanceScale;
+                        pivot = worldPosition + forward * distance;
+                        pivot.y = terrainHeight + size * 0.05f
+                            + camera.m_minDistance * 0.25f + offset;
+                    }
+                    camera.ClearTarget();
+                    camera.m_targetPosition = camera.m_currentPosition = pivot;
+                    camera.m_targetSize = camera.m_currentSize = size;
+                    camera.m_targetHeight = camera.m_currentHeight = terrainHeight;
+                    camera.m_currentAngle = viewAngle;
+                    // UpdateCurrentPosition applies native zoom-dependent
+                    // tilt to the target angle; invert it for this same view.
+                    Vector2 targetAngle = viewAngle;
+                    if (!camera.m_freeCamera && camera.m_maxTiltDistance > 0f)
+                        targetAngle.y = 90f - (90f - viewAngle.y)
+                            * (camera.m_maxTiltDistance * 0.5f + size)
+                            / (camera.m_maxTiltDistance * 0.5f);
+                    camera.m_targetAngle = targetAngle;
+                    CityAirMobilityDiagnostics.Advanced(
+                        "[CityAirMobility] Drone Follow camera released worldHeight="
+                        + worldPosition.y + " freeCameraSize=" + size);
+                    return;
+                }
+            }
+            camera.ClearTarget();
+        }
+
+        private void UpdateFollowCancellation(InstanceID selected)
+        {
+            CameraController camera = ToolsModifierControl.cameraController;
+            VehicleManager manager = VehicleManager.instance;
+            if (camera == null || manager == null)
+            {
+                _followedDrone = InstanceID.Empty;
+                _followedPrefab = null;
+                return;
+            }
+            if (_followedDrone.Vehicle != 0)
+            {
+                ushort previous = _followedDrone.Vehicle;
+                bool sameVehicle = previous < manager.m_vehicles.m_buffer.Length
+                    && (manager.m_vehicles.m_buffer[previous].m_flags
+                        & Vehicle.Flags.Created) != 0
+                    && manager.m_vehicles.m_buffer[previous].Info == _followedPrefab;
+                // Native selection and camera Follow are separate states.
+                // Cancel only the drone target observed being followed,
+                // never another camera target chosen by the player.
+                if (sameVehicle && selected != _followedDrone
+                    && camera.HasTarget(_followedDrone))
+                {
+                    ReleaseDroneCameraAtCurrentHeight(camera);
+                    CityAirMobilityDiagnostics.Advanced(
+                        "[CityAirMobility] Drone Follow cancelled after selection changed vehicle="
+                        + previous + ".");
+                }
+                if (!sameVehicle || selected != _followedDrone
+                    || !camera.HasTarget(_followedDrone))
+                {
+                    _followedDrone = InstanceID.Empty;
+                    _followedPrefab = null;
+                }
+            }
+            ushort current = selected.Vehicle;
+            if (FlyingCarFlightRegistry.LevelActive && current != 0
+                && current < manager.m_vehicles.m_buffer.Length)
+            {
+                ref Vehicle data = ref manager.m_vehicles.m_buffer[current];
+                if ((data.m_flags & Vehicle.Flags.Created) != 0
+                    && CargoDronePrefab.IsDedicated(data.Info)
+                    && camera.HasTarget(selected))
+                {
+                    _followedDrone = selected;
+                    _followedPrefab = data.Info;
+                }
+            }
+        }
 
         private void LateUpdate()
         {
             FlyingCarVisuals.HideStaleCargoDrones();
             InstanceID selected = WorldInfoPanel.GetCurrentInstanceID();
+            UpdateFollowCancellation(selected);
             if (selected.Vehicle == 0)
                 return;
 
@@ -2620,6 +2907,8 @@ namespace CityAirMobility
                 + " | Current flight: "
                 + deliveryCount
                 + (deliveryCount == 1 ? " delivery" : " deliveries");
+            if (CityAirMobilitySettings.AdvancedDiagnostics)
+                description += " | Vehicle ID: " + vehicleId;
             if (_nameField != null && _nameField.text != label)
                 _nameField.text = label;
             if (_typeLabel != null && _typeLabel.text != description)

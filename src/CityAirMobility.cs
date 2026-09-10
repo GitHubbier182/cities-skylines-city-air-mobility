@@ -820,8 +820,10 @@ namespace CityAirMobility
             Vector3 scale)
         {
             bool dedicatedCargoDrone = __instance is CargoDroneAI;
-            if (!dedicatedCargoDrone
-                && !FlyingCarFlightRegistry.IsHighlighted(vehicleID, ref data))
+            FlyingCarFlight observedFlight;
+            bool hasFlight = FlyingCarFlightRegistry.TryObserve(
+                vehicleID, ref data, out observedFlight);
+            if (!dedicatedCargoDrone && !hasFlight)
                 return;
 
             FlightDiscontinuityDiagnostics.ObserveRenderedPosition(
@@ -831,7 +833,7 @@ namespace CityAirMobility
 
             bool cargoDrone =
                 dedicatedCargoDrone
-                || FlyingCarFlightRegistry.IsCargoDrone(vehicleID, ref data);
+                || (hasFlight && observedFlight.IsCargoDrone);
             bool rendered = FlyingCarVisuals.Render(
                 cameraInfo,
                 vehicleID,
@@ -1042,6 +1044,8 @@ namespace CityAirMobility
         private static GameObject _cruiseProfileRoot;
         private static VehicleInfo _transitionProfile;
         private static VehicleInfo _cruiseProfile;
+        private static VehicleInfo _cancellationProfile;
+        private static GameObject _cancellationProfileRoot;
         private static int _scanCursor = 1;
         private static int _serviceScanCursor = 1;
         private static ActiveRoadFleetScan _activeFleetScan;
@@ -1209,15 +1213,19 @@ namespace CityAirMobility
                     + " failed; continuing the same gated audit locally."
                     + " exception=" + managerException);
             }
+            if (!ReferenceEquals(_orphanRecoveryScan, scan))
+                return;
+            _orphanRecoveryScanTicket = null;
+            bool completed = false;
             try
             {
-                while (!scan.Step())
-                {
-                }
-                _recordlessOrphanGateComplete = scan.VerifiedClear;
+                completed = scan.Step();
+                if (completed)
+                    _recordlessOrphanGateComplete = scan.VerifiedClear;
             }
             catch (Exception exception)
             {
+                completed = true;
                 _recordlessOrphanGateComplete = false;
                 Debug.LogError(
                     "[CityAirMobility] Gated orphan recovery failed; new"
@@ -1225,7 +1233,7 @@ namespace CityAirMobility
             }
             finally
             {
-                if (ReferenceEquals(_orphanRecoveryScan, scan))
+                if (completed && ReferenceEquals(_orphanRecoveryScan, scan))
                 {
                     _orphanRecoveryScan = null;
                     _orphanRecoveryScanTicket = null;
@@ -1671,7 +1679,6 @@ namespace CityAirMobility
                 _adapter.m_info = GetFlightProfile(
                     data.Info,
                     Vehicle.Flags.Flying);
-                _adapter.SetCargoDrone(false);
                 if (!_adapter.BeginFlight(
                         vehicleId,
                         ref data,
@@ -1981,21 +1988,24 @@ namespace CityAirMobility
                     + managerException);
             }
 
+            if (!ReferenceEquals(_activeFleetScan, scan))
+                return;
+            _activeFleetScanTicket = null;
+            bool completed = false;
             try
             {
-                while (!scan.Step())
-                {
-                }
+                completed = scan.Step();
             }
             catch (Exception exception)
             {
+                completed = true;
                 Debug.LogError(
                     "[CityAirMobility] Active-road local fallback failed: "
                     + exception);
             }
             finally
             {
-                if (ReferenceEquals(_activeFleetScan, scan))
+                if (completed && ReferenceEquals(_activeFleetScan, scan))
                 {
                     _activeFleetScan = null;
                     _activeFleetScanTicket = null;
@@ -2005,8 +2015,8 @@ namespace CityAirMobility
 
         private sealed class ActiveRoadFleetScan
         {
-            private const int CountBatchSize = 64;
-            private const int AdoptionBatchSize = 16;
+            private const int ObservationBatchSize = 256;
+            private const int CandidateRevalidationBatchSize = 16;
             private const int CountPhase = 0;
             private const int ServicePhase = 1;
             private const int CarPhase = 2;
@@ -2068,7 +2078,7 @@ namespace CityAirMobility
 
             private bool StepCount()
             {
-                int remaining = CountBatchSize;
+                int remaining = ObservationBatchSize;
                 while (_vehicleIndex < _vehicleLimit && remaining-- > 0)
                 {
                     ushort vehicleId = (ushort)_vehicleIndex;
@@ -2173,39 +2183,51 @@ namespace CityAirMobility
                     return false;
                 }
 
-                int remaining = AdoptionBatchSize;
+                int observationsRemaining = ObservationBatchSize;
+                int candidatesRemaining = CandidateRevalidationBatchSize;
                 int adoptionsRemaining = MaximumServiceAdoptionsPerStep;
-                while (remaining-- > 0 && adoptionsRemaining > 0)
+                while (observationsRemaining-- > 0
+                       && candidatesRemaining > 0
+                       && adoptionsRemaining > 0)
                 {
                     ushort vehicleId = (ushort)_vehicleIndex;
                     ref Vehicle data =
                         ref _manager.m_vehicles.m_buffer[vehicleId];
                     if (_eligiblePoliceCars > 0
                              && CityAirMobilitySettings.AllowPoliceCars
-                             && IsPoliceCarCandidate(ref data)
-                             && TryAdoptActivePoliceCar(vehicleId, ref data))
+                             && IsPoliceCarCandidate(ref data))
                     {
-                        _adopted++;
-                        _adoptedPoliceCars++;
-                        adoptionsRemaining--;
+                        candidatesRemaining--;
+                        if (TryAdoptActivePoliceCar(vehicleId, ref data))
+                        {
+                            _adopted++;
+                            _adoptedPoliceCars++;
+                            adoptionsRemaining--;
+                        }
                     }
                     else if (_eligibleHearses > 0
                              && CityAirMobilitySettings.AllowHearses
-                             && IsHearseCandidate(ref data)
-                             && TryAdoptActiveHearse(vehicleId, ref data))
+                             && IsHearseCandidate(ref data))
                     {
-                        _adopted++;
-                        _adoptedHearses++;
-                        adoptionsRemaining--;
+                        candidatesRemaining--;
+                        if (TryAdoptActiveHearse(vehicleId, ref data))
+                        {
+                            _adopted++;
+                            _adoptedHearses++;
+                            adoptionsRemaining--;
+                        }
                     }
                     else if (_eligiblePrisonerTransport > 0
                              && CityAirMobilitySettings.AllowPrisonerTransport
-                             && IsPrisonerTransportCandidate(ref data)
-                             && TryAdoptActivePoliceCar(vehicleId, ref data))
+                             && IsPrisonerTransportCandidate(ref data))
                     {
-                        _adopted++;
-                        _adoptedPrisonerTransport++;
-                        adoptionsRemaining--;
+                        candidatesRemaining--;
+                        if (TryAdoptActivePoliceCar(vehicleId, ref data))
+                        {
+                            _adopted++;
+                            _adoptedPrisonerTransport++;
+                            adoptionsRemaining--;
+                        }
                     }
 
                     AdvanceVehicleIndex();
@@ -2241,20 +2263,26 @@ namespace CityAirMobility
                     return true;
                 }
 
-                int remaining = AdoptionBatchSize;
+                int observationsRemaining = ObservationBatchSize;
+                int candidatesRemaining = CandidateRevalidationBatchSize;
                 int adoptionsRemaining = MaximumPassengerAdoptionsPerStep;
-                while (remaining-- > 0 && adoptionsRemaining > 0)
+                while (observationsRemaining-- > 0
+                       && candidatesRemaining > 0
+                       && adoptionsRemaining > 0)
                 {
                     ushort vehicleId = (ushort)_vehicleIndex;
                     ref Vehicle data =
                         ref _manager.m_vehicles.m_buffer[vehicleId];
-                    if (IsRoadCandidate(ref data)
-                        && TryAdoptActiveRoadCar(vehicleId, ref data))
+                    if (IsRoadCandidate(ref data))
                     {
-                        _adopted++;
-                        _adoptedPassengerCars++;
-                        _availableCarSlots--;
-                        adoptionsRemaining--;
+                        candidatesRemaining--;
+                        if (TryAdoptActiveRoadCar(vehicleId, ref data))
+                        {
+                            _adopted++;
+                            _adoptedPassengerCars++;
+                            _availableCarSlots--;
+                            adoptionsRemaining--;
+                        }
                     }
 
                     AdvanceVehicleIndex();
@@ -2338,6 +2366,10 @@ namespace CityAirMobility
                     + MaximumServiceAdoptionsPerStep
                     + " maximumPassengerAdoptionsPerStep="
                     + MaximumPassengerAdoptionsPerStep
+                    + " observationsPerStep="
+                    + ObservationBatchSize
+                    + " candidateRevalidationsPerStep="
+                    + CandidateRevalidationBatchSize
                     + " lifecycleContainment=per-vehicle"
                     + " scanOwner=Scratchy's Scan Manager.");
                 ResetRoadAdoptionDiagnostics();
@@ -2459,7 +2491,6 @@ namespace CityAirMobility
                 }
 
                 _adapter.m_info = GetFlightProfile(data.Info, data.m_flags);
-                _adapter.SetCargoDrone(false);
                 PrepareLiveRotationForSimulation(ref data);
                 _adapter.RunFlightStep(vehicleId, ref data, physicsLodRefPos);
                 FlyingCarFlightRegistry.EnforceTakeoffColumnAfterSimulation(
@@ -2614,12 +2645,22 @@ namespace CityAirMobility
                 ref data);
             if (!continuationRequested)
             {
-                Debug.LogWarning(
-                    "[CityAirMobility] Grounded road vehicle=" + vehicleId
-                    + " declined its one native continuation request after "
-                    + completion
-                    + "; CAM has ended ownership and will not retry,"
-                    + " reland or suppress release.");
+                if (roadAi is PassengerCarAI)
+                {
+                    ReleaseIrrecoverablePassengerVehicle(
+                        vehicleId,
+                        ref data,
+                        completion);
+                }
+                else
+                {
+                    Debug.LogWarning(
+                        "[CityAirMobility] Grounded road vehicle=" + vehicleId
+                        + " declined its one native continuation request after "
+                        + completion
+                        + "; CAM has ended ownership and will not retry,"
+                        + " reland or suppress release.");
+                }
             }
             CityAirMobilityDiagnostics.Advanced(
                 "[CityAirMobility] Grounded road vehicle=" + vehicleId
@@ -2627,6 +2668,75 @@ namespace CityAirMobility
                 + " after " + completion
                 + " continuationRequested=" + continuationRequested + ".");
             return continuationRequested;
+        }
+
+        private static void ReleaseIrrecoverablePassengerVehicle(
+            ushort vehicleId,
+            ref Vehicle data,
+            string completion)
+        {
+            VehicleManager manager = VehicleManager.instance;
+            if (manager == null)
+            {
+                Debug.LogWarning(
+                    "[CityAirMobility] Grounded passenger vehicle=" + vehicleId
+                    + " declined its one native continuation request after "
+                    + completion
+                    + ", but the native vehicle manager was unavailable;"
+                    + " CAM has ended ownership.");
+                return;
+            }
+
+            int vehicleLimit = CityAirMobilityCapacity.GetUShortBufferLimit(
+                manager.m_vehicles.m_size,
+                manager.m_vehicles.m_buffer.Length);
+            if (vehicleId == 0 || vehicleId >= vehicleLimit)
+            {
+                Debug.LogWarning(
+                    "[CityAirMobility] Could not release an irrecoverable"
+                    + " grounded passenger vehicle after " + completion
+                    + " because its native identity was out of range: vehicle="
+                    + vehicleId + ".");
+                return;
+            }
+
+            VehicleInfo expectedInfo = data.Info;
+            uint expectedCitizenUnits = data.m_citizenUnits;
+            try
+            {
+                manager.ReleaseVehicle(vehicleId);
+            }
+            catch (Exception exception)
+            {
+                Debug.LogError(
+                    "[CityAirMobility] Native release failed for irrecoverable"
+                    + " grounded passenger vehicle=" + vehicleId
+                    + " after " + completion + ": " + exception.Message);
+                return;
+            }
+
+            ref Vehicle current = ref manager.m_vehicles.m_buffer[vehicleId];
+            bool released = (current.m_flags & Vehicle.Flags.Created) == 0
+                            || current.Info != expectedInfo
+                            || current.m_citizenUnits != expectedCitizenUnits;
+            if (released)
+            {
+                Debug.LogWarning(
+                    "[CityAirMobility] Released irrecoverable grounded"
+                    + " passenger vehicle=" + vehicleId
+                    + " through the native vehicle manager after its one"
+                    + " continuation request was declined following "
+                    + completion + ".");
+                return;
+            }
+
+            Debug.LogWarning(
+                "[CityAirMobility] Native release of irrecoverable grounded"
+                + " passenger vehicle=" + vehicleId
+                + " was deferred by another lifecycle owner after "
+                + completion
+                + "; CAM has ended ownership and will not bypass that"
+                + " owner's safety boundary.");
         }
 
         internal static void RestoreGroundedSpawnAfterRejectedContinuation(
@@ -2687,7 +2797,6 @@ namespace CityAirMobility
             }
 
             _adapter.m_info = GetFlightProfile(data.Info, data.m_flags);
-            _adapter.SetCargoDrone(false);
             _adapter.UpdateFlightFrame(vehicleId, ref data, ref frameData);
             FlyingCarFlight flight;
             if (FlyingCarFlightRegistry.TryGet(vehicleId, ref data, out flight))
@@ -2942,7 +3051,6 @@ namespace CityAirMobility
             try
             {
                 _adapter.m_info = GetTakeoffProfile(data.Info);
-                _adapter.SetCargoDrone(false);
                 if (!_adapter.BeginFlight(vehicleId, ref data, startPosition, destination))
                     throw new InvalidOperationException("Native HelicopterAI declined flight initialization.");
 
@@ -3061,7 +3169,6 @@ namespace CityAirMobility
             try
             {
                 _adapter.m_info = GetTakeoffProfile(data.Info);
-                _adapter.SetCargoDrone(false);
                 if (!_adapter.BeginFlight(
                         vehicleId,
                         ref data,
@@ -3257,7 +3364,6 @@ namespace CityAirMobility
             try
             {
                 _adapter.m_info = GetTakeoffProfile(data.Info);
-                _adapter.SetCargoDrone(false);
                 if (!_adapter.BeginFlight(
                         vehicleId,
                         ref data,
@@ -3558,7 +3664,8 @@ namespace CityAirMobility
 
         internal static VehicleInfo GetFlightProfile(VehicleInfo source, Vehicle.Flags flags)
         {
-            if (_transitionProfile != null && _cruiseProfile != null)
+            if (_transitionProfile != null && _cruiseProfile != null
+                && _cancellationProfile != null)
                 return SelectFlightProfile(flags);
             if (source == null)
                 return null;
@@ -3577,7 +3684,13 @@ namespace CityAirMobility
                     CruiseAcceleration,
                     CruiseMaximumSpeed,
                     out _cruiseProfileRoot);
-                if (_transitionProfile == null || _cruiseProfile == null)
+                _cancellationProfile = CreateFlightProfile(
+                    source, "City Air Mobility 600 mph Cancellation Profile",
+                    CruiseAcceleration,
+                    FlyingCarFlightRegistry.CancellationFrameSpeed,
+                    out _cancellationProfileRoot);
+                if (_transitionProfile == null || _cruiseProfile == null
+                    || _cancellationProfile == null)
                     throw new InvalidOperationException("A required phase profile was not created.");
 
                 Debug.Log("[CityAirMobility] Immutable flight profiles initialized:"
@@ -3596,6 +3709,16 @@ namespace CityAirMobility
                 DestroyFlightProfiles();
                 return source;
             }
+        }
+
+        internal static VehicleInfo GetCancellationFlightProfile(
+            VehicleInfo source, Vehicle.Flags flags)
+        {
+            VehicleInfo normal = GetFlightProfile(source, flags);
+            if ((flags & (Vehicle.Flags.TakingOff | Vehicle.Flags.Landing)) != 0
+                || source == null)
+                return normal;
+            return _cancellationProfile ?? normal;
         }
 
         internal static VehicleInfo GetTakeoffProfile(VehicleInfo source)
@@ -3650,6 +3773,10 @@ namespace CityAirMobility
                 UnityEngine.Object.Destroy(_transitionProfileRoot);
             if (_cruiseProfileRoot != null)
                 UnityEngine.Object.Destroy(_cruiseProfileRoot);
+            if (_cancellationProfileRoot != null)
+                UnityEngine.Object.Destroy(_cancellationProfileRoot);
+            _cancellationProfileRoot = null;
+            _cancellationProfile = null;
             _transitionProfileRoot = null;
             _cruiseProfileRoot = null;
             _transitionProfile = null;
@@ -4159,7 +4286,8 @@ namespace CityAirMobility
                 "[CityAirMobility] Road vehicle="
                 + vehicleId
                 + " moved its occupied touchdown to a clear compatible"
-                + " lane or road margin;"
+                + " lane or road margin from=" + currentLandingPosition
+                + " to=" + landingPosition + ";"
                 + " CAM will land there and return the unchanged journey"
                 + " immediately to vanilla.");
             return true;
@@ -4609,23 +4737,15 @@ namespace CityAirMobility
 
     internal sealed class FlyingCarFlightAdapter : HelicopterAI
     {
-        private bool _cargoDrone;
-        private float _cargoAltitudeOffset;
-
-        internal void SetCargoDrone(
-            bool value,
-            float altitudeOffset = 0f)
-        {
-            _cargoDrone = value;
-            _cargoAltitudeOffset = value ? altitudeOffset : 0f;
-        }
-
         internal float GetEquivalentFlightHeight(
             ushort vehicleId,
             Vector3 startPosition,
             Vector3 endPosition)
         {
-            return base.GetFlightHeight(vehicleId, startPosition, endPosition);
+            return base.GetFlightHeight(
+                vehicleId,
+                startPosition,
+                endPosition);
         }
 
         internal bool BeginFlight(
@@ -4650,6 +4770,62 @@ namespace CityAirMobility
             base.FrameDataUpdated(vehicleId, ref data, ref frameData);
         }
 
+        protected override Vector4 GetTargetPos(
+            ushort vehicleID,
+            ref Vehicle vehicleData)
+        {
+            FlyingCarFlight flight;
+            if (TryGetNativeCargoTarget(
+                    vehicleID,
+                    ref vehicleData,
+                    out flight))
+            {
+                // The native cargo building remains the delivery owner, but
+                // the helicopter route endpoint is CAM's validated roadside
+                // margin. HelicopterAI owns the complete curved route to this
+                // point; CAM does not rewrite its steering or frame output.
+                Vector4 target = flight.CargoTouchdownPosition;
+                target.w = 0f;
+                return target;
+            }
+
+            return base.GetTargetPos(vehicleID, ref vehicleData);
+        }
+
+        public override void UpdateBuildingTargetPositions(
+            ushort vehicleID,
+            ref Vehicle vehicleData,
+            Vector3 refPos,
+            ushort leaderID,
+            ref Vehicle leaderData,
+            ref int index,
+            float minSqrDistance)
+        {
+            // Preserve HelicopterAI's complete target/state update. Cargo
+            // buildings are not helicopter facilities, however, so restore
+            // the one validated route endpoint after vanilla temporarily
+            // writes the building centre into targetPos0.
+            base.UpdateBuildingTargetPositions(
+                vehicleID,
+                ref vehicleData,
+                refPos,
+                leaderID,
+                ref leaderData,
+                ref index,
+                minSqrDistance);
+
+            FlyingCarFlight flight;
+            if (TryGetNativeCargoTarget(
+                    vehicleID,
+                    ref vehicleData,
+                    out flight))
+            {
+                Vector4 target = flight.CargoTouchdownPosition;
+                target.w = 0f;
+                vehicleData.m_targetPos0 = target;
+            }
+        }
+
         internal Matrix4x4 CalculateFlightBodyMatrix(
             Vehicle.Flags flags,
             ref Vector3 position,
@@ -4665,23 +4841,25 @@ namespace CityAirMobility
                 ref swayPosition);
         }
 
-        protected override float GetFlightHeight(
-            ushort vehicleID,
-            Vector3 startPosition,
-            Vector3 endPosition)
-        {
-            float height = base.GetFlightHeight(
-                vehicleID,
-                startPosition,
-                endPosition);
-            return _cargoDrone ? height + _cargoAltitudeOffset : height;
-        }
-
         public override bool ArriveAtDestination(ushort vehicleID, ref Vehicle vehicleData)
         {
             FlyingCarFlightRegistry.MarkArrived(vehicleID, ref vehicleData);
             CityAirMobilityDiagnostics.Advanced("[CityAirMobility] Vehicle " + vehicleID + " completed its native flight leg.");
             return false;
+        }
+
+        private static bool TryGetNativeCargoTarget(
+            ushort vehicleId,
+            ref Vehicle data,
+            out FlyingCarFlight flight)
+        {
+            flight = default(FlyingCarFlight);
+            return FlyingCarFlightRegistry.TryGet(
+                       vehicleId,
+                       ref data,
+                       out flight)
+                   && flight.IsCargoDrone
+                   && !flight.ForcedRecoveryLanding;
         }
     }
 

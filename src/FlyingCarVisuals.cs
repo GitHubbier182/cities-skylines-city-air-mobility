@@ -7,6 +7,7 @@ namespace CityAirMobility
     {
         private const int VehicleCapacity = 65536;
         private const float CargoDroneGroundClearance = 0.42f;
+        private const float CargoDroneCameraClearanceRadius = 2.25f;
         private static readonly int[] LastRenderedFrame = new int[VehicleCapacity];
         private static readonly GameObject[] CargoDroneRoots =
             new GameObject[VehicleCapacity];
@@ -50,6 +51,7 @@ namespace CityAirMobility
 
             if (isCargoDrone)
                 return QueueCargoDrone(
+                    cameraInfo,
                     vehicleId,
                     data.Info,
                     data.m_transferSize,
@@ -257,12 +259,33 @@ namespace CityAirMobility
         }
 
         private static bool QueueCargoDrone(
+            RenderManager.CameraInfo cameraInfo,
             ushort vehicleId,
             VehicleInfo vehicleInfo,
             ushort nativeLoad,
             Vector3 position,
             Quaternion rotation)
         {
+            float physicalScale =
+                CargoDronePrefab.GetPhysicalScale(
+                    vehicleInfo,
+                    nativeLoad);
+            Vector3 visualPosition =
+                position
+                + Vector3.up
+                  * (CargoDroneGroundClearance * physicalScale);
+            float cameraClearance =
+                CargoDroneCameraClearanceRadius * physicalScale
+                + Mathf.Max(0f, cameraInfo.m_near);
+            if ((visualPosition - cameraInfo.m_position).sqrMagnitude
+                < cameraClearance * cameraClearance)
+            {
+                GameObject existingRoot = CargoDroneRoots[vehicleId];
+                if (existingRoot != null && existingRoot.activeSelf)
+                    existingRoot.SetActive(false);
+                return true;
+            }
+
             EnsureResources();
             if (_cargoBodyMesh == null
                 || _cargoPanelMesh == null
@@ -285,16 +308,9 @@ namespace CityAirMobility
             if (root == null || rotors == null)
                 return false;
 
-            float physicalScale =
-                CargoDronePrefab.GetPhysicalScale(
-                    vehicleInfo,
-                    nativeLoad);
             root.transform.localScale =
                 new Vector3(physicalScale, physicalScale, physicalScale);
-            root.transform.position =
-                position
-                + Vector3.up
-                  * (CargoDroneGroundClearance * physicalScale);
+            root.transform.position = visualPosition;
             root.transform.rotation = rotation;
             if (!root.activeSelf)
                 root.SetActive(true);

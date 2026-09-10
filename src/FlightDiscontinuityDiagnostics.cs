@@ -63,7 +63,7 @@ namespace CityAirMobility
                 return;
 
             FlyingCarFlight flight;
-            if (!FlyingCarFlightRegistry.TryGet(
+            if (!FlyingCarFlightRegistry.TryObserve(
                     vehicleId,
                     ref data,
                     out flight))

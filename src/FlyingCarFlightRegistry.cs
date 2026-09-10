@@ -31,6 +31,16 @@ namespace CityAirMobility
         public float CargoAltitudeOffset;
         public Vector3 CargoTouchdownPosition;
         public bool CargoTrafficMarginApplied;
+        public string LandingWaitReason; // Transient diagnostic, not persisted.
+        // A cargo flight that violates the bounded movement-progress contract
+        // lands under the existing primary-control shutdown controller and is
+        // then released instead of completing or continuing its transaction.
+        // This owner survives a save made during the recovery landing.
+        public bool CargoAbortAfterTouchdown;
+        // Only the native HelicopterAI arrival callback may establish this
+        // boundary. Vehicle.Flags.Landing is an internal approach state and
+        // does not transfer horizontal movement or frame ownership to CAM.
+        public bool CargoNativeArrivalConfirmed;
         public bool PassengerTrafficStepApplied;
         public byte PassengerLandingRelocationCount;
         public byte LandingBlockedAttemptCount;
@@ -94,6 +104,7 @@ namespace CityAirMobility
 
         private const int VehicleCapacity = 65536;
         private const int MaximumCargoRehydrationPasses = 3;
+        private const int MaximumPriorityReconciliationsPerFrame = 4;
         private const float LegacyFrameRelinkDistanceSqr = 4f;
         private const float LandingReservationRadius = 12f;
         private const float LandingReservationRadiusSqr =
@@ -104,6 +115,11 @@ namespace CityAirMobility
             50f / 60f;
         private const float PrimaryShutdownHorizontalUnitsPerSimulationFrame =
             300f / 60f;
+        // CAM displays one native velocity unit as 8 km/h; authoritative
+        // movement advances that velocity over 16 simulation frames.
+        internal const float CancellationFrameSpeed = 600f * 1.609344f / 8f;
+        private const float CancellationUnitsPerSimulationFrame =
+            CancellationFrameSpeed / 16f;
         private const float RelocatedLandingMaximumHorizontalSpeed = 10f;
         private const float RelocatedLandingMinimumHorizontalSpeed = 2f;
         private const float RelocatedLandingDistanceResponse = 0.75f;
@@ -184,7 +200,8 @@ namespace CityAirMobility
 
         // Called only from the simulation thread. This is a read-only view of
         // exact live registry identities and owns no lifecycle decision.
-        public static ActiveFlightPopulationSnapshot CaptureActivePopulation()
+        public static ActiveFlightPopulationSnapshot CaptureActivePopulation(
+            System.Text.StringBuilder cancellationDetails = null)
         {
             ActiveFlightPopulationSnapshot snapshot =
                 default(ActiveFlightPopulationSnapshot);
@@ -232,6 +249,21 @@ namespace CityAirMobility
                 {
                     snapshot.Unclassified++;
                     continue;
+                }
+
+                if (cancellationDetails != null
+                    && !CityAirMobilitySettings.IsPrimaryFlightControlEnabled(info))
+                {
+                    cancellationDetails.Append(" [vehicle=").Append(vehicleIndex)
+                        .Append(" ai=").Append(info.m_vehicleAI.GetType().Name)
+                        .Append(" primaryLanding=").Append(flight.PrimaryControlLanding)
+                        .Append(" waitingClearance=").Append(flight.WaitingForLandingClearance)
+                        .Append(" committed=").Append(flight.VerticalLandingCommitted)
+                        .Append(" gate=").Append(flight.LandingWaitReason ?? "none")
+                        .Append(" cargoMarginApplied=").Append(flight.CargoTrafficMarginApplied)
+                        .Append(" position=").Append(data.GetLastFramePosition())
+                        .Append(" destination=").Append(GetLandingAnchor(flight))
+                        .Append(']');
                 }
 
                 if (flight.IsCargoDrone
@@ -389,6 +421,7 @@ namespace CityAirMobility
                 CargoAltitudeOffset = cargoAltitudeOffset,
                 CargoTouchdownPosition = cargoTouchdownPosition,
                 CargoTrafficMarginApplied = false,
+                CargoNativeArrivalConfirmed = false,
                 PassengerTrafficStepApplied = false,
                 PassengerLandingRelocationCount = 0,
                 LandingBlockedAttemptCount = 0,
@@ -748,6 +781,10 @@ namespace CityAirMobility
                 }
                 if (version >= 17)
                     writer.Write(flight.PrimaryControlLanding);
+                if (version >= 18)
+                    writer.Write(flight.CargoAbortAfterTouchdown);
+                if (version >= 19)
+                    writer.Write(flight.CargoNativeArrivalConfirmed);
             }
         }
 
@@ -870,6 +907,10 @@ namespace CityAirMobility
                     && reader.ReadBoolean();
                 if (flight.PrimaryControlLanding)
                     flight.ForcedRecoveryLanding = true;
+                flight.CargoAbortAfterTouchdown = version >= 18
+                    && reader.ReadBoolean();
+                flight.CargoNativeArrivalConfirmed = version >= 19
+                    && reader.ReadBoolean();
                 if (!IsValidPersistedFlight(
                         flight,
                         savedKind,
@@ -1146,7 +1187,11 @@ namespace CityAirMobility
                 || flight.RoadHandoffMaximumDistanceSqr < 0f
                 || (version >= 8
                     && flight.PassengerLandingRelocationCount
-                       > MaximumPassengerLandingRelocations))
+                       > MaximumPassengerLandingRelocations)
+                || (flight.CargoAbortAfterTouchdown
+                    && !flight.IsCargoDrone)
+                || (flight.CargoNativeArrivalConfirmed
+                    && !flight.IsCargoDrone))
             {
                 return false;
             }
@@ -1182,119 +1227,132 @@ namespace CityAirMobility
             if (liveLimit <= 1)
                 return;
 
-            int inspected = 0;
-            while (inspected < VehicleCapacity - 1)
+            for (int processed = 0;
+                 processed < MaximumPriorityReconciliationsPerFrame
+                 && _priorityPendingFlightCount > 0;
+                 processed++)
             {
-                if (_pendingReconciliationCursor >= VehicleCapacity)
-                    _pendingReconciliationCursor = 1;
-                ushort savedVehicleId =
-                    (ushort)_pendingReconciliationCursor++;
-                inspected++;
-                PendingLoadedFlight pending =
-                    PendingLoadedFlights[savedVehicleId];
-                if (!pending.Active
-                    || PendingReconciliationAttempts[savedVehicleId] >= 3)
+                int inspected = 0;
+                bool processedPending = false;
+                while (inspected < VehicleCapacity - 1)
                 {
-                    continue;
-                }
+                    if (_pendingReconciliationCursor >= VehicleCapacity)
+                        _pendingReconciliationCursor = 1;
+                    ushort savedVehicleId =
+                        (ushort)_pendingReconciliationCursor++;
+                    inspected++;
+                    PendingLoadedFlight pending =
+                        PendingLoadedFlights[savedVehicleId];
+                    if (!pending.Active
+                        || PendingReconciliationAttempts[savedVehicleId] >= 3)
+                    {
+                        continue;
+                    }
 
-                ref Vehicle savedSlot =
-                    ref manager.m_vehicles.m_buffer[savedVehicleId];
-                bool citizenUnitsRebound;
-                bool transitionNormalized;
-                if (TryActivatePendingLoadedFlight(
-                        savedVehicleId,
-                        ref savedSlot,
-                        out citizenUnitsRebound,
-                        out transitionNormalized))
-                {
-                    LogPendingReconciliation(
-                        "bound",
-                        savedVehicleId,
-                        savedVehicleId);
-                    return;
-                }
+                    processedPending = true;
 
-                ushort loadedVehicleId;
-                PersistedFlyingVehicleKind loadedKind;
-                if (pending.AllowLegacyRelink
-                    && TryFindLegacyRelinkCandidate(
-                        savedVehicleId,
-                        pending.Flight,
-                        liveLimit,
-                        out loadedVehicleId,
-                        out loadedKind))
-                {
-                    byte attempts =
-                        PendingReconciliationAttempts[savedVehicleId];
-                    PendingLoadedFlights[savedVehicleId] =
-                        default(PendingLoadedFlight);
-                    UntrackLandingReservation(savedVehicleId);
-                    PendingReconciliationAttempts[savedVehicleId] = 0;
-                    pending.Kind = loadedKind;
-                    ref Vehicle loadedData =
-                        ref manager.m_vehicles.m_buffer[loadedVehicleId];
-                    pending.FlightFlags =
-                        loadedData.m_flags & NativeFlightFlags;
-                    pending.SourceBuilding = loadedData.m_sourceBuilding;
-                    pending.TargetBuilding = loadedData.m_targetBuilding;
-                    pending.TransferSize = loadedData.m_transferSize;
-                    PendingLoadedFlights[loadedVehicleId] = pending;
-                    TrackLandingReservation(
-                        loadedVehicleId,
-                        pending.Flight);
-                    PendingReconciliationAttempts[loadedVehicleId] = attempts;
-                    LoadedVehicleIdRemaps[savedVehicleId] = loadedVehicleId;
-                    UniversalFlyingCarController.RemapLoadedVehicleState(
-                        savedVehicleId,
-                        loadedVehicleId);
-                    AmbulanceFlightController.RemapLoadedVehicleState(
-                        savedVehicleId,
-                        loadedVehicleId);
-                    CargoDroneController.RemapLoadedVehicleState(
-                        savedVehicleId,
-                        loadedVehicleId);
+                    ref Vehicle savedSlot =
+                        ref manager.m_vehicles.m_buffer[savedVehicleId];
+                    bool citizenUnitsRebound;
+                    bool transitionNormalized;
                     if (TryActivatePendingLoadedFlight(
-                            loadedVehicleId,
-                            ref loadedData,
+                            savedVehicleId,
+                            ref savedSlot,
                             out citizenUnitsRebound,
                             out transitionNormalized))
                     {
                         LogPendingReconciliation(
-                            "relinked",
+                            "bound",
+                            savedVehicleId,
+                            savedVehicleId);
+                        break;
+                    }
+
+                    ushort loadedVehicleId;
+                    PersistedFlyingVehicleKind loadedKind;
+                    if (pending.AllowLegacyRelink
+                        && TryFindLegacyRelinkCandidate(
+                            savedVehicleId,
+                            pending.Flight,
+                            liveLimit,
+                            out loadedVehicleId,
+                            out loadedKind))
+                    {
+                        byte attempts =
+                            PendingReconciliationAttempts[savedVehicleId];
+                        PendingLoadedFlights[savedVehicleId] =
+                            default(PendingLoadedFlight);
+                        UntrackLandingReservation(savedVehicleId);
+                        PendingReconciliationAttempts[savedVehicleId] = 0;
+                        pending.Kind = loadedKind;
+                        ref Vehicle loadedData =
+                            ref manager.m_vehicles.m_buffer[loadedVehicleId];
+                        pending.FlightFlags =
+                            loadedData.m_flags & NativeFlightFlags;
+                        pending.SourceBuilding = loadedData.m_sourceBuilding;
+                        pending.TargetBuilding = loadedData.m_targetBuilding;
+                        pending.TransferSize = loadedData.m_transferSize;
+                        PendingLoadedFlights[loadedVehicleId] = pending;
+                        TrackLandingReservation(
+                            loadedVehicleId,
+                            pending.Flight);
+                        PendingReconciliationAttempts[loadedVehicleId] =
+                            attempts;
+                        LoadedVehicleIdRemaps[savedVehicleId] = loadedVehicleId;
+                        UniversalFlyingCarController.RemapLoadedVehicleState(
                             savedVehicleId,
                             loadedVehicleId);
+                        AmbulanceFlightController.RemapLoadedVehicleState(
+                            savedVehicleId,
+                            loadedVehicleId);
+                        CargoDroneController.RemapLoadedVehicleState(
+                            savedVehicleId,
+                            loadedVehicleId);
+                        if (TryActivatePendingLoadedFlight(
+                                loadedVehicleId,
+                                ref loadedData,
+                                out citizenUnitsRebound,
+                                out transitionNormalized))
+                        {
+                            LogPendingReconciliation(
+                                "relinked",
+                                savedVehicleId,
+                                loadedVehicleId);
+                        }
+                        break;
                     }
-                    return;
+
+                    PendingReconciliationAttempts[savedVehicleId]++;
+                    if (PendingReconciliationAttempts[savedVehicleId] >= 3)
+                    {
+                        _priorityPendingFlightCount--;
+                        _pendingLoadedFlightCount--;
+                        PendingLoadedFlights[savedVehicleId] =
+                            default(PendingLoadedFlight);
+                        UntrackLandingReservation(savedVehicleId);
+                        PendingReconciliationAttempts[savedVehicleId] = 0;
+                        UniversalFlyingCarController.DiscardLoadedVehicleState(
+                            savedVehicleId);
+                        AmbulanceFlightController.DiscardLoadedVehicleState(
+                            savedVehicleId);
+                        CargoDroneController.DiscardLoadedVehicleState(
+                            savedVehicleId);
+                        Debug.LogWarning(
+                            "[CityAirMobility] Stale saved flight retired after"
+                            + " three priority reconciliation attempts"
+                            + " vehicle=" + savedVehicleId
+                            + " remainingPriority="
+                            + _priorityPendingFlightCount
+                            + " remainingPending="
+                            + _pendingLoadedFlightCount
+                            + "; no live vehicle matched its authoritative"
+                            + " identity.");
+                    }
+                    break;
                 }
 
-                PendingReconciliationAttempts[savedVehicleId]++;
-                if (PendingReconciliationAttempts[savedVehicleId] >= 3)
-                {
-                    _priorityPendingFlightCount--;
-                    _pendingLoadedFlightCount--;
-                    PendingLoadedFlights[savedVehicleId] =
-                        default(PendingLoadedFlight);
-                    UntrackLandingReservation(savedVehicleId);
-                    PendingReconciliationAttempts[savedVehicleId] = 0;
-                    UniversalFlyingCarController.DiscardLoadedVehicleState(
-                        savedVehicleId);
-                    AmbulanceFlightController.DiscardLoadedVehicleState(
-                        savedVehicleId);
-                    CargoDroneController.DiscardLoadedVehicleState(
-                        savedVehicleId);
-                    Debug.LogWarning(
-                        "[CityAirMobility] Stale saved flight retired after"
-                        + " three priority reconciliation attempts"
-                        + " vehicle=" + savedVehicleId
-                        + " remainingPriority="
-                        + _priorityPendingFlightCount
-                        + " remainingPending="
-                        + _pendingLoadedFlightCount
-                        + "; no live vehicle matched its authoritative"
-                        + " identity.");
-                }
-                return;
+                if (!processedPending)
+                    return;
             }
         }
 
@@ -1466,6 +1524,15 @@ namespace CityAirMobility
                 || data.m_sourceBuilding != pending.SourceBuilding
                 || data.m_targetBuilding != pending.TargetBuilding
                 || data.m_transferSize != pending.TransferSize)
+            {
+                return false;
+            }
+
+            // A saved cargo flight cannot own a live carrier without its
+            // matching delivery transaction. Older stale release records may
+            // otherwise bind by prefab/endpoints and strand it at touchdown.
+            if (pending.Flight.IsCargoDrone
+                && !CargoDroneController.IsActive(vehicleId, ref data))
             {
                 return false;
             }
@@ -1647,6 +1714,37 @@ namespace CityAirMobility
                 reader.ReadSingle());
         }
 
+        internal static string DescribeDiagnosticState(ushort vehicleId, ref Vehicle data)
+        {
+            // TryGet can bind pending saves and repair entries; do not use
+            // it in a diagnostic reader.
+            FlyingCarFlight flight = Flights[vehicleId];
+            bool matches = flight.Phase != FlyingCarPhase.None
+                && (data.m_flags & Vehicle.Flags.Created) != 0
+                && data.Info != null
+                && flight.PrefabIndex == data.Info.m_prefabDataIndex
+                && flight.CitizenUnits == data.m_citizenUnits;
+            return "camLevelActive=" + LevelActive
+                + " camPhase=" + flight.Phase
+                + " camIdentityMatches=" + matches
+                + " camPendingSave=" + PendingLoadedFlights[vehicleId].Active
+                + " camCargoFlight=" + flight.IsCargoDrone
+                + " camPrimaryLanding=" + flight.PrimaryControlLanding;
+        }
+
+        // Presentation must not bind saves, repair registry state or mutate
+        // reservation collections concurrently with simulation.
+        internal static bool TryObserve(
+            ushort vehicleId, ref Vehicle data, out FlyingCarFlight flight)
+        {
+            flight = Flights[vehicleId];
+            return vehicleId != 0
+                   && flight.Phase != FlyingCarPhase.None
+                   && (data.m_flags & Vehicle.Flags.Created) != 0
+                   && data.Info != null
+                   && flight.PrefabIndex == data.Info.m_prefabDataIndex;
+        }
+
         public static bool TryGet(ushort vehicleId, ref Vehicle data, out FlyingCarFlight flight)
         {
             flight = default(FlyingCarFlight);
@@ -1774,6 +1872,8 @@ namespace CityAirMobility
             flight.LandingReservationCommitted = true;
             flight.ForcedRecoveryLanding = true;
             flight.PrimaryControlLanding = true;
+            flight.PassengerTrafficStepApplied = false;
+            flight.PassengerLandingRelocationCount = 0;
             flight.WaitingForLandingClearance = false;
             flight.LandingClearanceWaitStartFrame = 0u;
             flight.LandingQueueRegistered = false;
@@ -1807,6 +1907,40 @@ namespace CityAirMobility
             Flights[vehicleId] = flight;
             TrackLandingReservation(vehicleId, flight);
             return true;
+        }
+
+        public static bool ForceCargoAbortLanding(
+            ushort vehicleId,
+            ref Vehicle data,
+            Vector3 destination)
+        {
+            FlyingCarFlight flight;
+            if (!TryGet(vehicleId, ref data, out flight)
+                || !flight.IsCargoDrone
+                || flight.Phase != FlyingCarPhase.Flying
+                || flight.CargoAbortAfterTouchdown
+                || !ForcePrimaryControlLanding(
+                    vehicleId,
+                    ref data,
+                    destination)
+                || !TryGet(vehicleId, ref data, out flight))
+            {
+                return false;
+            }
+
+            flight.CargoAbortAfterTouchdown = true;
+            Flights[vehicleId] = flight;
+            return true;
+        }
+
+        public static bool ShouldAbortCargoAfterTouchdown(
+            ushort vehicleId,
+            ref Vehicle data)
+        {
+            FlyingCarFlight flight;
+            return TryGet(vehicleId, ref data, out flight)
+                   && flight.IsCargoDrone
+                   && flight.CargoAbortAfterTouchdown;
         }
 
         public static bool IsGroundContinuationRetryPending(
@@ -2204,6 +2338,95 @@ namespace CityAirMobility
             Flights[vehicleId] = flight;
         }
 
+        public static bool SetCargoTakeoffAltitude(
+            ushort vehicleId,
+            ref Vehicle data,
+            float altitude)
+        {
+            FlyingCarFlight flight;
+            if (!TryGet(vehicleId, ref data, out flight)
+                || flight.Phase != FlyingCarPhase.Flying
+                || !flight.IsCargoDrone
+                || flight.TakeoffReleased
+                || !IsFinite(altitude))
+            {
+                return false;
+            }
+
+            flight.StableAltitude = Mathf.Max(
+                flight.TakeoffPosition.y,
+                altitude);
+            flight.StableAltitudePhase = Vehicle.Flags.TakingOff;
+            flight.HasStableAltitude = true;
+            Flights[vehicleId] = flight;
+            return true;
+        }
+
+        public static bool RunAuthoritativeCargoTakeoffStep(
+            ushort vehicleId,
+            ref Vehicle data)
+        {
+            FlyingCarFlight flight;
+            if (!TryGet(vehicleId, ref data, out flight)
+                || flight.Phase != FlyingCarPhase.Flying
+                || !flight.IsCargoDrone
+                || flight.TakeoffReleased
+                || (data.m_flags & Vehicle.Flags.TakingOff) == 0
+                || !flight.HasStableAltitude)
+            {
+                return false;
+            }
+
+            Vehicle.Frame frame = data.GetLastFrameData();
+            Vector3 previousPosition = frame.m_position;
+            uint elapsed = flight.TakeoffReleaseFrame == 0u
+                ? 1u
+                : unchecked(CurrentFrame - flight.TakeoffReleaseFrame);
+            if (elapsed == 0u)
+                elapsed = 1u;
+            else if (elapsed > MaximumLandingFrameDelta)
+                elapsed = MaximumLandingFrameDelta;
+            float verticalStep =
+                LandingVerticalUnitsPerSimulationFrame * elapsed;
+            frame.m_position.x = flight.TakeoffPosition.x;
+            frame.m_position.z = flight.TakeoffPosition.z;
+            frame.m_position.y = Mathf.Min(
+                flight.StableAltitude,
+                frame.m_position.y + verticalStep);
+            bool reachedAltitude =
+                frame.m_position.y
+                >= flight.StableAltitude - TouchdownTolerance;
+            frame.m_velocity = reachedAltitude
+                ? Vector3.zero
+                : Vector3.up * AuthoritativeEndpointFrameSpeed;
+            frame.m_swayPosition = Vector3.zero;
+            frame.m_swayVelocity = Vector3.zero;
+            frame.m_rotation =
+                UniversalFlyingCarController.LevelFlightRotation(
+                    frame.m_rotation);
+            frame.m_angleVelocity = 0f;
+            frame.m_steerAngle = 0f;
+            data.SetFrameData(CurrentFrame, frame);
+            SetSegmentFromFrame(ref data, ref frame);
+            RelocateSpawnedVehicleGrid(
+                vehicleId,
+                ref data,
+                previousPosition,
+                frame.m_position);
+
+            flight.TakeoffReleaseFrame = CurrentFrame;
+            flight.LastSafePosition = frame.m_position;
+            flight.HasLastSafePosition = true;
+            if (reachedAltitude)
+            {
+                flight.TakeoffReleased = true;
+                data.m_flags &= ~Vehicle.Flags.TakingOff;
+                data.m_flags |= Vehicle.Flags.Flying;
+            }
+            Flights[vehicleId] = flight;
+            return true;
+        }
+
         public static void EnforceTakeoffColumnAfterSimulation(
             ushort vehicleId,
             ref Vehicle data)
@@ -2321,6 +2544,16 @@ namespace CityAirMobility
             frameData.m_swayPosition.z = 0f;
             frameData.m_swayVelocity.x = 0f;
             frameData.m_swayVelocity.z = 0f;
+        }
+
+        public static void RecordLandingWaitReason(ushort vehicleId, string reason)
+        {
+            if (vehicleId != 0 && Flights[vehicleId].Phase == FlyingCarPhase.Flying)
+            {
+                FlyingCarFlight flight = Flights[vehicleId];
+                flight.LandingWaitReason = reason;
+                Flights[vehicleId] = flight;
+            }
         }
 
         public static bool SetLandingClearanceWait(
@@ -2526,6 +2759,7 @@ namespace CityAirMobility
             if (!TryGet(vehicleId, ref data, out flight)
                 || flight.Phase != FlyingCarPhase.Flying
                 || (!flight.IsCargoDrone
+                    && !flight.PrimaryControlLanding
                     && flight.PassengerLandingRelocationCount
                        >= MaximumPassengerLandingRelocations))
             {
@@ -2689,8 +2923,8 @@ namespace CityAirMobility
             float descentElapsedFrames = 0f;
             bool wasVerticallyCommitted =
                 flight.VerticalLandingCommitted;
-            bool primaryShutdownLanding =
-                flight.PrimaryControlLanding;
+            bool acceleratedRecoveryLanding =
+                flight.ForcedRecoveryLanding;
             if (!flight.VerticalLandingCommitted)
             {
                 float deltaX = landingAnchor.x - position.x;
@@ -2704,7 +2938,7 @@ namespace CityAirMobility
                     GetLandingHorizontalUnitsPerSimulationFrame(
                         flight,
                         remaining,
-                        primaryShutdownLanding);
+                        acceleratedRecoveryLanding);
                 if (remaining <= TouchdownTolerance)
                 {
                     position.x = landingAnchor.x;
@@ -2724,7 +2958,7 @@ namespace CityAirMobility
                             approachDirection,
                             Vector3.up);
                     float yawDegreesPerSimulationFrame =
-                        primaryShutdownLanding
+                        acceleratedRecoveryLanding
                             ? PrimaryShutdownYawDegreesPerSimulationFrame
                             : flight.PassengerTrafficStepApplied
                             ? RelocatedLandingYawDegreesPerSimulationFrame
@@ -2782,6 +3016,27 @@ namespace CityAirMobility
                 flight.LandingColumnAlignmentFrame = CurrentFrame;
             }
 
+            if (flight.VerticalLandingCommitted && !wasVerticallyCommitted)
+            {
+                // Alignment can reach the column in this step from outside
+                // ApplyLandingYawAtColumn's tolerance. Commit the body yaw
+                // actually proved clear, rather than the travel heading.
+                Quaternion touchdownRotation;
+                if (AirborneFlightPrimitives.TryResolveClearLandingYaw(
+                        vehicleId, ref data, landingAnchor,
+                        out touchdownRotation))
+                {
+                    rotation = touchdownRotation;
+                }
+                else
+                {
+                    flight.VerticalLandingCommitted = false;
+                    flight.LandingColumnAligning = true;
+                    flight.WaitingForLandingClearance = true;
+                    flight.RetryFrame = 0u;
+                }
+            }
+
             if (flight.VerticalLandingCommitted)
             {
                 if (wasVerticallyCommitted)
@@ -2791,7 +3046,7 @@ namespace CityAirMobility
                     descentElapsedFrames = landingElapsed;
                 }
                 float descentStep =
-                    (primaryShutdownLanding
+                    (acceleratedRecoveryLanding
                         ? PrimaryShutdownVerticalUnitsPerSimulationFrame
                         : LandingVerticalUnitsPerSimulationFrame)
                     * descentElapsedFrames;
@@ -2815,7 +3070,7 @@ namespace CityAirMobility
                 landingAnchor,
                 rotation,
                 reachedTouchdown,
-                primaryShutdownLanding);
+                acceleratedRecoveryLanding);
             frame.m_swayPosition = Vector3.zero;
             frame.m_swayVelocity = Vector3.zero;
             UniversalFlyingCarController.ApplyAuthoritativeLandingBank(
@@ -2855,12 +3110,25 @@ namespace CityAirMobility
             if (!TryGet(vehicleId, ref data, out flight)
                 || !flight.IsCargoDrone
                 || flight.Phase != FlyingCarPhase.Flying
-                || flight.CargoTrafficMarginApplied)
+                || (flight.CargoTrafficMarginApplied
+                    && CityAirMobilitySettings.AllowCargoDrones)
+                || !IsFinite(position)
+                || flight.VerticalLandingCommitted
+                || (position - flight.CargoTouchdownPosition).sqrMagnitude < 1f
+                || IsLandingReserved(position, vehicleId)
+                || !AirborneFlightPrimitives.IsGroundPositionClear(vehicleId, position))
             {
                 return false;
             }
 
             Vector3 currentPosition = data.GetLastFramePosition();
+            RemoveLandingQueueVehicle(vehicleId);
+            flight.LandingQueueRegistered = false;
+            flight.LandingQueueArrivalFrame = 0u;
+            flight.WaitingForLandingClearance = false;
+            flight.LandingClearanceWaitStartFrame = 0u;
+            flight.LandingBlockedAttemptCount = 0;
+            flight.LandingWaitReason = null;
             flight.CargoTouchdownPosition = position;
             flight.CargoTrafficMarginApplied = true;
             flight.RetryFrame = 0u;
@@ -2889,8 +3157,9 @@ namespace CityAirMobility
             if (!TryGet(vehicleId, ref data, out flight)
                 || flight.IsCargoDrone
                 || flight.Phase != FlyingCarPhase.Flying
-                || flight.PassengerLandingRelocationCount
-                   >= MaximumPassengerLandingRelocations)
+                || (!flight.PrimaryControlLanding
+                    && flight.PassengerLandingRelocationCount
+                       >= MaximumPassengerLandingRelocations))
             {
                 return false;
             }
@@ -2898,8 +3167,18 @@ namespace CityAirMobility
             Vector3 currentPosition = data.GetLastFramePosition();
             flight.Destination = position;
             flight.PassengerTrafficStepApplied = true;
-            flight.PassengerLandingRelocationCount++;
+            // Shutdown must remain recoverable when moving road traffic
+            // consumes successive clear margins, including a saved flight
+            // that already exhausted the old three-relocation limit. Keep
+            // the persisted byte bounded; searches retain their timed gate.
+            if (flight.PassengerLandingRelocationCount
+                < MaximumPassengerLandingRelocations)
+                flight.PassengerLandingRelocationCount++;
+            flight.LandingQueueRegistered = false;
+            flight.LandingQueueArrivalFrame = 0u;
+            flight.LandingQueueAreaAnchor = position;
             flight.LandingBlockedAttemptCount = 0;
+            flight.RetryFrame = 0u;
             flight.WaitingForLandingClearance = false;
             flight.LandingClearanceWaitStartFrame = 0u;
             flight.LandingAlternativeRetryFrame = unchecked(
@@ -2915,6 +3194,7 @@ namespace CityAirMobility
             flight.LastSafePosition = currentPosition;
             flight.HasLastSafePosition = true;
             Flights[vehicleId] = flight;
+            RemoveLandingQueueVehicle(vehicleId);
             TrackLandingReservation(vehicleId, flight);
             return true;
         }
@@ -3006,9 +3286,12 @@ namespace CityAirMobility
         private static float GetLandingHorizontalUnitsPerSimulationFrame(
             FlyingCarFlight flight,
             float remainingDistance,
-            bool primaryShutdownLanding)
+            bool acceleratedRecoveryLanding)
         {
-            if (primaryShutdownLanding)
+            if (flight.PrimaryControlLanding
+                || (flight.IsCargoDrone && !CityAirMobilitySettings.AllowCargoDrones))
+                return CancellationUnitsPerSimulationFrame;
+            if (acceleratedRecoveryLanding)
                 return PrimaryShutdownHorizontalUnitsPerSimulationFrame;
             if (!flight.PassengerTrafficStepApplied)
                 return LandingHorizontalUnitsPerSimulationFrame;
@@ -3036,7 +3319,7 @@ namespace CityAirMobility
             Vector3 landingAnchor,
             Quaternion rotation,
             bool reachedTouchdown,
-            bool primaryShutdownLanding)
+            bool acceleratedRecoveryLanding)
         {
             // Vehicle render history stores one frame per sixteen simulation
             // ticks and consumes m_velocity as the outgoing Bezier tangent.
@@ -3053,7 +3336,7 @@ namespace CityAirMobility
                     0f,
                     position.y - landingAnchor.y);
                 float endpointFrameSpeed =
-                    (primaryShutdownLanding
+                    (acceleratedRecoveryLanding
                         ? PrimaryShutdownVerticalSpeed
                         : AuthoritativeLandingVerticalSpeed)
                     * MaximumLandingFrameDelta / 60f;
@@ -3084,7 +3367,7 @@ namespace CityAirMobility
                 GetLandingHorizontalUnitsPerSimulationFrame(
                     flight,
                     remainingHorizontal,
-                    primaryShutdownLanding)
+                    acceleratedRecoveryLanding)
                 * MaximumLandingFrameDelta;
             return direction * Mathf.Min(
                 intendedDistance,
@@ -3158,6 +3441,8 @@ namespace CityAirMobility
                 return;
 
             flight.Phase = FlyingCarPhase.AwaitingGroundPath;
+            if (flight.IsCargoDrone)
+                flight.CargoNativeArrivalConfirmed = true;
             flight.RetryFrame = CurrentFrame + 1u;
             Flights[vehicleId] = flight;
         }
@@ -3168,12 +3453,16 @@ namespace CityAirMobility
         {
             FlyingCarFlight flight;
             if (!TryGet(vehicleId, ref data, out flight)
-                || flight.IsCargoDrone
                 || flight.Phase != FlyingCarPhase.AwaitingGroundPath)
             {
                 return false;
             }
 
+            // Passenger/service and cargo controllers all call this boundary
+            // after the shared native helicopter adapter reports arrival.
+            // Cargo then uses CargoTouchdownPosition through GetLandingAnchor;
+            // rejecting it here leaves the flight permanently awaiting while
+            // its four old horizontal frame slots continue to be rendered.
             flight.Phase = FlyingCarPhase.Flying;
             flight.RetryFrame = 0u;
             flight.WaitingForLandingClearance = false;
@@ -3194,6 +3483,23 @@ namespace CityAirMobility
             data.m_flags |= Vehicle.Flags.Landing;
             Flights[vehicleId] = flight;
             return true;
+        }
+
+        internal static void ClearReleasedCargoFlight(ushort vehicleId)
+        {
+            if (vehicleId == 0)
+                return;
+
+            // A recreated carrier can be allocated into another saved flight's
+            // slot and then rolled back. Release the live ledger, but retain
+            // the pending saved identity and its reservation for reconciliation.
+            FlightDiscontinuityDiagnostics.Clear(vehicleId);
+            RemoveLandingQueueVehicle(vehicleId);
+            Flights[vehicleId] = default(FlyingCarFlight);
+            if (PendingLoadedFlights[vehicleId].Active)
+                TrackLandingReservation(vehicleId, PendingLoadedFlights[vehicleId].Flight);
+            else
+                UntrackLandingReservation(vehicleId);
         }
 
         public static void Clear(ushort vehicleId)
@@ -3437,6 +3743,7 @@ namespace CityAirMobility
                 return;
             }
 
+            UntrackLandingReservation(vehicleId);
             List<ushort> vehicleIds;
             if (!LandingReservationCells.TryGetValue(key, out vehicleIds))
             {
@@ -3450,9 +3757,19 @@ namespace CityAirMobility
 
         private static void UntrackLandingReservation(ushort vehicleId)
         {
-            if (vehicleId == 0)
+            if (vehicleId == 0 || !LandingReservationIndexed[vehicleId])
                 return;
+
+            long key = LandingReservationCellKeys[vehicleId];
             LandingReservationIndexed[vehicleId] = false;
+            LandingReservationCellKeys[vehicleId] = 0L;
+            List<ushort> vehicleIds;
+            if (LandingReservationCells.TryGetValue(key, out vehicleIds))
+            {
+                vehicleIds.Remove(vehicleId);
+                if (vehicleIds.Count == 0)
+                    LandingReservationCells.Remove(key);
+            }
         }
 
         private static bool TryGetIndexedLandingReservation(

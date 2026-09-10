@@ -64,8 +64,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Include="PublicBuildVersion.cs" />
     <Compile Include="src\CityAirMobilityMod.cs" />
+    <Compile Include="src\DiagnosticBridge.cs" />
     <Compile Include="src\CityAirMobilityCapacity.cs" />
     <Compile Include="src\CityAirMobilityScanCoordinator.cs" />
     <Compile Include="src\CityAirMobilityVehicleRules.cs" />
@@ -95,5 +95,6 @@
     </None>
   </ItemGroup>
 
+  <ItemGroup><Compile Include="Shared/PublicBuildIdentity.cs" /></ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
 </Project>

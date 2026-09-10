@@ -2,7 +2,7 @@
 <ModMetaData>
   <name>City Air Mobility: Flying Cars &amp; Delivery Drones</name>
   <author>ScratchyBald</author>
-  <version>1.2.4</version>
+  <version>1.2.5</version>
   <assembly>CityAirMobility.dll</assembly>
   <description>Lets private cars and optional road-service vehicles fly longer trips, with dedicated drones carrying real cargo. Requires Harmony.</description>
   <url></url>

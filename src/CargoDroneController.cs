@@ -27,6 +27,39 @@ namespace CityAirMobility
 
     internal static class CargoDroneController
     {
+        internal static string DescribeDiagnosticState(ushort vehicleId, ref Vehicle data)
+        {
+            CargoDroneTransaction transaction = Transactions[vehicleId];
+            bool matches = transaction.Active && data.Info != null
+                && transaction.PrefabIndex == data.Info.m_prefabDataIndex
+                && transaction.SourceBuilding == data.m_sourceBuilding
+                && transaction.TargetBuilding == data.m_targetBuilding
+                && transaction.TransferType == data.m_transferType
+                && transaction.CargoAmount == data.m_transferSize;
+            return " camTransaction=" + transaction.Active
+                + " camTransactionMatches=" + matches
+                + " camTransactionSource=" + transaction.SourceBuilding
+                + " camTransactionTarget=" + transaction.TargetBuilding
+                + " camTransactionLoad=" + transaction.CargoAmount
+                + " camPendingCargoSave=" + PendingLoadedCargoStates[vehicleId].Active
+                + " camPendingLaunch=" + HasPendingLaunchPosition[vehicleId]
+                + " camBlockedTarget=" + BlockedTargetBuildings[vehicleId];
+        }
+
+        private struct CargoMotionProgress
+        {
+            public bool Active;
+            public uint CitizenUnits;
+            public int PrefabIndex;
+            public Vector3 Target;
+            public float InitialHorizontalDistance;
+            public float BestHorizontalDistance;
+            public uint LastProgressFrame;
+            public uint ObservationCount;
+            public uint NextLandingSearchFrame;
+            public bool SearchFailureLogged;
+        }
+
         private struct PendingLoadedCargoState
         {
             public bool Active;
@@ -46,6 +79,9 @@ namespace CityAirMobility
         private const float MinimumContinuationFlightDistance = 12f;
         private const float GroundTouchdownSeparation = 6f;
         private const float GroundTouchdownHeight = 5f;
+        private const float CargoProgressDistance = 4f;
+        private const uint MaximumCargoNoProgressFrames = 2048u;
+        private const uint RecoveryLandingSearchRetryFrames = 256u;
 
         private static readonly CargoDroneTransaction[] Transactions =
             new CargoDroneTransaction[VehicleCapacity];
@@ -64,6 +100,8 @@ namespace CityAirMobility
             new ushort[VehicleCapacity];
         private static readonly uint[] BlockedTargetStartFrames =
             new uint[VehicleCapacity];
+        private static readonly CargoMotionProgress[] MotionProgress =
+            new CargoMotionProgress[VehicleCapacity];
         private static readonly List<ushort> PendingGroundVehicles =
             new List<ushort>();
         private static readonly List<ushort> RehydratedPersistentVehicles =
@@ -83,7 +121,7 @@ namespace CityAirMobility
         private static int _adoptRejectLaunch;
         private static int _adoptRejectDistance;
         private static int _adoptRejectLaunchColumn;
-        private static int _adoptRejectCorridor;
+        private static int _adoptRejectFlightRuntime;
         private static int _adoptRejectDuplicate;
         private static int _adoptRejectBeginFlight;
         private static bool _roadSeparationConfirmed;
@@ -154,6 +192,7 @@ namespace CityAirMobility
                 BlockedTargetStartFrames,
                 0,
                 BlockedTargetStartFrames.Length);
+            Array.Clear(MotionProgress, 0, MotionProgress.Length);
             PendingGroundVehicles.Clear();
             RehydratedPersistentVehicles.Clear();
             _persistentRestoredTransactionCount = 0;
@@ -437,7 +476,7 @@ namespace CityAirMobility
                 frame.m_swayPosition = Vector3.zero;
                 frame.m_swayVelocity = Vector3.zero;
                 frame.m_angleVelocity = 0f;
-                Vector3 heading = flight.Destination - position;
+                Vector3 heading = flight.CargoTouchdownPosition - position;
                 heading.y = 0f;
                 if (heading.sqrMagnitude > 0.01f)
                     frame.m_rotation = Quaternion.LookRotation(heading);
@@ -471,7 +510,7 @@ namespace CityAirMobility
             {
                 if (!committed)
                 {
-                    manager.ReleaseVehicle(createdVehicleId);
+                    ReleaseUncommittedRehydratedCarrier(manager, createdVehicleId);
                     PendingLoadedCargoStates[createdVehicleId] =
                         allocatedPending;
                 }
@@ -488,7 +527,7 @@ namespace CityAirMobility
                 PendingLoadedCargoStates[vehicleId];
             VehicleManager manager = VehicleManager.instance;
             if (manager != null)
-                manager.ReleaseVehicle(vehicleId);
+                ReleaseUncommittedRehydratedCarrier(manager, vehicleId);
             PendingLoadedCargoStates[vehicleId] = pending;
         }
 
@@ -528,7 +567,7 @@ namespace CityAirMobility
 
                 try
                 {
-                    manager.ReleaseVehicle(vehicleId);
+                    ReleaseUncommittedRehydratedCarrier(manager, vehicleId);
                 }
                 catch (Exception exception)
                 {
@@ -538,6 +577,19 @@ namespace CityAirMobility
                         + vehicleId + ": " + exception.Message);
                 }
             }
+        }
+
+        // Only load-time replacement carriers enter this rollback. Their load
+        // is a copy of the still-owned saved manifest, not a fresh withdrawal.
+        // Release native links/path/record with an empty payload so vanilla
+        // cannot refund that copy into the source building.
+        private static void ReleaseUncommittedRehydratedCarrier(
+            VehicleManager manager,
+            ushort vehicleId)
+        {
+            ref Vehicle data = ref manager.m_vehicles.m_buffer[vehicleId];
+            data.m_transferSize = 0;
+            manager.ReleaseVehicle(vehicleId);
         }
 
         public static bool ActivateRehydratedPersistentState(
@@ -623,7 +675,12 @@ namespace CityAirMobility
                 || !CargoDronePrefab.IsDedicated(data.Info)
                 || (pending.Transaction.PrefabIndex != 0
                     && data.Info.m_prefabDataIndex
-                       != pending.Transaction.PrefabIndex))
+                       != pending.Transaction.PrefabIndex)
+                || (pending.Transaction.Active
+                    && (data.m_sourceBuilding != pending.Transaction.SourceBuilding
+                        || data.m_targetBuilding != pending.Transaction.TargetBuilding
+                        || data.m_transferType != pending.Transaction.TransferType
+                        || data.m_transferSize != pending.Transaction.CargoAmount)))
             {
                 return false;
             }
@@ -785,21 +842,24 @@ namespace CityAirMobility
                     + managerException);
             }
 
+            if (!ReferenceEquals(_activeFleetScan, scan))
+                return;
+            _activeFleetScanTicket = null;
+            bool completed = false;
             try
             {
-                while (!scan.Step())
-                {
-                }
+                completed = scan.Step();
             }
             catch (Exception exception)
             {
+                completed = true;
                 Debug.LogError(
                     "[CityAirMobility] Cargo-fleet local fallback failed: "
                     + exception);
             }
             finally
             {
-                if (ReferenceEquals(_activeFleetScan, scan))
+                if (completed && ReferenceEquals(_activeFleetScan, scan))
                 {
                     _activeFleetScan = null;
                     _activeFleetScanTicket = null;
@@ -915,9 +975,12 @@ namespace CityAirMobility
 
             private bool StepContinuation()
             {
-                int remaining = AdoptionBatchSize;
+                int observationsRemaining = CountBatchSize;
+                int candidatesRemaining = AdoptionBatchSize;
                 int adoptionsRemaining = MaximumAdoptionsPerStep;
-                while (remaining-- > 0 && adoptionsRemaining > 0)
+                while (observationsRemaining-- > 0
+                       && candidatesRemaining > 0
+                       && adoptionsRemaining > 0)
                 {
                     ushort vehicleId = (ushort)_vehicleIndex;
                     ref Vehicle data =
@@ -925,6 +988,7 @@ namespace CityAirMobility
                     if (HasPendingLaunchPosition[vehicleId]
                         && IsCandidate(ref data))
                     {
+                        candidatesRemaining--;
                         _candidates++;
                         _continuationCandidates++;
                         if (TryAdopt(vehicleId, ref data))
@@ -967,9 +1031,12 @@ namespace CityAirMobility
                     return true;
                 }
 
-                int remaining = AdoptionBatchSize;
+                int observationsRemaining = CountBatchSize;
+                int candidatesRemaining = AdoptionBatchSize;
                 int adoptionsRemaining = MaximumAdoptionsPerStep;
-                while (remaining-- > 0 && adoptionsRemaining > 0)
+                while (observationsRemaining-- > 0
+                       && candidatesRemaining > 0
+                       && adoptionsRemaining > 0)
                 {
                     ushort vehicleId = (ushort)_vehicleIndex;
                     ref Vehicle data =
@@ -977,6 +1044,7 @@ namespace CityAirMobility
                     if (!HasPendingLaunchPosition[vehicleId]
                         && IsCandidate(ref data))
                     {
+                        candidatesRemaining--;
                         _candidates++;
                         if (TryAdopt(vehicleId, ref data))
                         {
@@ -1047,12 +1115,13 @@ namespace CityAirMobility
                         + " adoptRejectDistance=" + _adoptRejectDistance
                         + " adoptRejectLaunchColumn="
                         + _adoptRejectLaunchColumn
-                        + " adoptRejectCorridor=" + _adoptRejectCorridor
+                        + " adoptRejectFlightRuntime="
+                        + _adoptRejectFlightRuntime
                         + " adoptRejectDuplicate=" + _adoptRejectDuplicate
                         + " adoptRejectBeginFlight="
                         + _adoptRejectBeginFlight
                         + " lifecycleContainment=per-vehicle"
-                        + " cruiseLayerOffsets=-40f/+40f"
+                        + " airborneRouteOwner=native-HelicopterAI"
                         + " scanOwner=Scratchy's Scan Manager.");
                     ResetAdoptionDiagnostics();
                 }
@@ -1098,9 +1167,8 @@ namespace CityAirMobility
                 return false;
             }
 
-            return IsReturningToSource(ref data)
-                   || (data.m_targetBuilding != 0
-                       && data.m_transferSize >= 1)
+            return (data.m_targetBuilding != 0
+                    && data.m_transferSize >= 1)
                    || (HasPendingLaunchPosition[vehicleId]
                        && (data.m_flags & Vehicle.Flags.WaitingTarget) != 0);
         }
@@ -1157,6 +1225,60 @@ namespace CityAirMobility
                 return true;
             }
 
+            if (!flight.TakeoffReleased)
+            {
+                if ((data.m_flags & Vehicle.Flags.TakingOff) != 0)
+                {
+                    Vector3 currentPosition = data.GetLastFramePosition();
+                    if (!flight.HasStableAltitude
+                        || flight.StableAltitude
+                           <= currentPosition.y + 0.01f)
+                    {
+                        float takeoffAltitude =
+                            _flightAdapter.GetEquivalentFlightHeight(
+                                vehicleId,
+                                currentPosition,
+                                flight.CargoTouchdownPosition);
+                        if (float.IsNaN(takeoffAltitude)
+                            || float.IsInfinity(takeoffAltitude)
+                            || !FlyingCarFlightRegistry
+                                .SetCargoTakeoffAltitude(
+                                    vehicleId,
+                                    ref data,
+                                    takeoffAltitude))
+                        {
+                            AirborneFlightPrimitives
+                                .HoldAtCurrentAirbornePose(ref data);
+                            return true;
+                        }
+                    }
+
+                    if (!FlyingCarFlightRegistry
+                        .RunAuthoritativeCargoTakeoffStep(
+                            vehicleId,
+                            ref data))
+                    {
+                        AirborneFlightPrimitives
+                            .HoldAtCurrentAirbornePose(ref data);
+                    }
+                    return true;
+                }
+
+                // Normalize any restored pre-release record whose native
+                // transition flag had already cleared. This changes only the
+                // one-way ownership latch and never rewrites its live frame.
+                FlyingCarFlightRegistry.EnforceTakeoffColumnAfterSimulation(
+                    vehicleId,
+                    ref data);
+                FlyingCarFlightRegistry.TryGet(
+                    vehicleId,
+                    ref data,
+                    out flight);
+            }
+
+            // HelicopterAI owns the curved airborne route to the validated
+            // road margin. Its Landing flag is the agreed handoff to CAM's
+            // fixed-column terminal transition; it is not a delivery callback.
             if ((data.m_flags & Vehicle.Flags.Landing) != 0)
             {
                 if (!LandingTrafficController.MayAdvance(
@@ -1171,43 +1293,50 @@ namespace CityAirMobility
                 {
                     AirborneFlightPrimitives
                         .StabilizeGroundedFrame(ref data);
-                    CompleteDelivery(
-                        cargoAi,
-                        vehicleId,
-                        ref data);
+                    if (FlyingCarFlightRegistry
+                        .ShouldAbortCargoAfterTouchdown(
+                            vehicleId,
+                            ref data))
+                    {
+                        ReleaseMisbehavingCargoAfterTouchdown(
+                            vehicleId,
+                            ref data);
+                    }
+                    else
+                    {
+                        CompleteDelivery(
+                            cargoAi,
+                            vehicleId,
+                            ref data);
+                    }
                 }
                 return true;
             }
 
-            _flightAdapter.m_info =
-                AirborneFlightPrimitives.GetFlightProfile(
-                    data.Info,
-                    data.m_flags);
-            _flightAdapter.SetCargoDrone(
-                true,
-                flight.CargoAltitudeOffset);
-            UniversalFlyingCarController
-                .PrepareLiveRotationForSimulation(ref data);
+            if (ObserveCargoMotionAndBeginRecovery(
+                    vehicleId,
+                    ref data,
+                    flight))
+            {
+                return true;
+            }
+            FlyingCarFlightRegistry.TryGet(
+                vehicleId,
+                ref data,
+                out flight);
+
+            _flightAdapter.m_info = CityAirMobilitySettings.AllowCargoDrones
+                ? AirborneFlightPrimitives.GetFlightProfile(data.Info, data.m_flags)
+                : UniversalFlyingCarController.GetCancellationFlightProfile(
+                    data.Info, data.m_flags);
             _flightAdapter.RunFlightStep(
                 vehicleId,
                 ref data,
                 physicsLodRefPos);
-            FlyingCarFlightRegistry.EnforceTakeoffColumnAfterSimulation(
+            FlyingCarFlightRegistry.RecordSafePosition(
                 vehicleId,
-                ref data);
-
-            FlyingCarFlight updated;
-            if (FlyingCarFlightRegistry.TryGet(
-                    vehicleId,
-                    ref data,
-                    out updated)
-                && updated.Phase == FlyingCarPhase.AwaitingGroundPath)
-            {
-                FlyingCarFlightRegistry
-                    .BeginAuthoritativeRoadLandingAfterNativeArrival(
-                        vehicleId,
-                        ref data);
-            }
+                ref data,
+                data.GetLastFramePosition());
             return true;
         }
 
@@ -1217,10 +1346,17 @@ namespace CityAirMobility
             ref Vehicle.Frame frameData)
         {
             if (_flightAdapter == null
-                || !CargoDronePrefab.IsDedicated(data.Info)
-                || !FlyingCarFlightRegistry.IsFlying(
+                || !CargoDronePrefab.IsDedicated(data.Info))
+            {
+                return false;
+            }
+
+            FlyingCarFlight flight;
+            if (!FlyingCarFlightRegistry.TryGet(
                     vehicleId,
-                    ref data))
+                    ref data,
+                    out flight)
+                || !flight.IsCargoDrone)
             {
                 return false;
             }
@@ -1233,50 +1369,207 @@ namespace CityAirMobility
                 return true;
             }
 
-            FlyingCarFlight flight;
-            if (!FlyingCarFlightRegistry.TryGet(
+            if (!flight.TakeoffReleased
+                && (data.m_flags & Vehicle.Flags.TakingOff) != 0)
+            {
+                FlyingCarFlightRegistry.ApplyVanillaTransitionGeometry(
                     vehicleId,
                     ref data,
-                    out flight)
-                || !flight.IsCargoDrone)
-            {
-                return false;
+                    ref frameData);
+                frameData.m_rotation = UniversalFlyingCarController
+                    .LevelFlightRotation(frameData.m_rotation);
+                frameData.m_angleVelocity = 0f;
+                frameData.m_steerAngle = 0f;
+                frameData.m_swayPosition = Vector3.zero;
+                frameData.m_swayVelocity = Vector3.zero;
+                return true;
             }
-            _flightAdapter.m_info =
-                AirborneFlightPrimitives.GetFlightProfile(
-                    data.Info,
-                    data.m_flags);
-            _flightAdapter.SetCargoDrone(
-                true,
-                flight.CargoAltitudeOffset);
+
+            _flightAdapter.m_info = CityAirMobilitySettings.AllowCargoDrones
+                ? AirborneFlightPrimitives.GetFlightProfile(data.Info, data.m_flags)
+                : UniversalFlyingCarController.GetCancellationFlightProfile(
+                    data.Info, data.m_flags);
             _flightAdapter.UpdateFlightFrame(
                 vehicleId,
                 ref data,
                 ref frameData);
-
-            Vector3 lastSafe;
-            FlyingCarFlightRegistry.TryGetLastSafePosition(
-                vehicleId,
-                ref data,
-                out lastSafe);
-            FlyingCarCollisionAvoidance.ApplyManagedFlightRules(
-                vehicleId,
-                ref data,
-                flight.CargoTouchdownPosition,
-                lastSafe,
-                ref frameData);
-            FlyingCarFlightRegistry.ApplyVanillaTransitionGeometry(
-                vehicleId,
-                ref data,
-                ref frameData);
-            UniversalFlyingCarController.ApplyVisualBank(ref frameData);
-            frameData.m_swayPosition.x = 0f;
-            frameData.m_swayPosition.z = 0f;
-            FlyingCarFlightRegistry.RecordSafePosition(
-                vehicleId,
-                ref data,
-                frameData.m_position);
             return true;
+        }
+
+        private static bool ObserveCargoMotionAndBeginRecovery(
+            ushort vehicleId,
+            ref Vehicle data,
+            FlyingCarFlight flight)
+        {
+            if (vehicleId == 0
+                || !flight.IsCargoDrone
+                || flight.Phase != FlyingCarPhase.Flying
+                || flight.CargoNativeArrivalConfirmed
+                || flight.CargoAbortAfterTouchdown)
+            {
+                ClearCargoMotionProgress(vehicleId);
+                return false;
+            }
+
+            SimulationManager simulation = SimulationManager.instance;
+            uint currentFrame = simulation == null
+                ? 0u
+                : simulation.m_currentFrameIndex;
+            Vector3 position = data.GetLastFramePosition();
+            CargoMotionProgress progress = EnsureCargoMotionProgress(
+                vehicleId,
+                flight,
+                position,
+                currentFrame);
+
+            if (!flight.TakeoffReleased
+                || (data.m_flags & Vehicle.Flags.TakingOff) != 0)
+            {
+                progress.BestHorizontalDistance = HorizontalDistance(
+                    position,
+                    flight.CargoTouchdownPosition);
+                progress.InitialHorizontalDistance =
+                    progress.BestHorizontalDistance;
+                progress.LastProgressFrame = currentFrame;
+                progress.ObservationCount++;
+                MotionProgress[vehicleId] = progress;
+                return false;
+            }
+
+            float distance = HorizontalDistance(
+                position,
+                flight.CargoTouchdownPosition);
+            if (progress.BestHorizontalDistance - distance
+                >= CargoProgressDistance)
+            {
+                progress.BestHorizontalDistance = distance;
+                progress.LastProgressFrame = currentFrame;
+                progress.SearchFailureLogged = false;
+            }
+            progress.ObservationCount++;
+            if (unchecked(currentFrame - progress.LastProgressFrame)
+                < MaximumCargoNoProgressFrames)
+            {
+                MotionProgress[vehicleId] = progress;
+                return false;
+            }
+
+            if (unchecked(currentFrame - progress.NextLandingSearchFrame)
+                >= 0x80000000u)
+            {
+                MotionProgress[vehicleId] = progress;
+                AirborneFlightPrimitives.HoldAtCurrentAirbornePose(
+                    ref data);
+                return true;
+            }
+
+            Vector3 recoveryLanding;
+            if (!PrimaryControlRoadLandingResolver.TryResolveCargoAbort(
+                    vehicleId,
+                    ref data,
+                    out recoveryLanding)
+                || !FlyingCarFlightRegistry.ForceCargoAbortLanding(
+                    vehicleId,
+                    ref data,
+                    recoveryLanding))
+            {
+                progress.NextLandingSearchFrame = unchecked(
+                    currentFrame + RecoveryLandingSearchRetryFrames);
+                if (!progress.SearchFailureLogged)
+                {
+                    progress.SearchFailureLogged = true;
+                    Debug.LogWarning(
+                        "[CityAirMobility] Misbehaving cargo drone="
+                        + vehicleId
+                        + " is held at its last accepted pose while CAM"
+                        + " waits for a clear compatible recovery road"
+                        + " margin; reason=NoHorizontalProgress"
+                        + " position=" + position + ".");
+                }
+                MotionProgress[vehicleId] = progress;
+                AirborneFlightPrimitives.HoldAtCurrentAirbornePose(
+                    ref data);
+                return true;
+            }
+
+            uint stalledFrames = unchecked(
+                currentFrame - progress.LastProgressFrame);
+            Debug.LogWarning(
+                "[CityAirMobility] Misbehaving cargo drone diverted to"
+                + " controlled landing and native release vehicle="
+                + vehicleId
+                + " identityCitizenUnits=" + flight.CitizenUnits
+                + " identityPrefab=" + flight.PrefabIndex
+                + " reason=NoHorizontalProgress"
+                + " observations=" + progress.ObservationCount
+                + " stalledSimulationFrames=" + stalledFrames
+                + " initialHorizontalDistance="
+                + progress.InitialHorizontalDistance.ToString("0.0")
+                + " bestHorizontalDistance="
+                + progress.BestHorizontalDistance.ToString("0.0")
+                + " currentHorizontalDistance="
+                + distance.ToString("0.0")
+                + " currentPosition=" + position
+                + " recoveryLanding=" + recoveryLanding + ".");
+            ClearCargoMotionProgress(vehicleId);
+            // The recovery transaction now owns movement. Do not let the
+            // caller execute another native cruise step after this handoff.
+            AirborneFlightPrimitives.HoldAtCurrentAirbornePose(ref data);
+            return true;
+        }
+
+        private static CargoMotionProgress EnsureCargoMotionProgress(
+            ushort vehicleId,
+            FlyingCarFlight flight,
+            Vector3 position,
+            uint currentFrame)
+        {
+            CargoMotionProgress progress = MotionProgress[vehicleId];
+            float targetDeltaX = progress.Target.x
+                                 - flight.CargoTouchdownPosition.x;
+            float targetDeltaZ = progress.Target.z
+                                 - flight.CargoTouchdownPosition.z;
+            bool sameIdentity = progress.Active
+                                && progress.CitizenUnits
+                                   == flight.CitizenUnits
+                                && progress.PrefabIndex
+                                   == flight.PrefabIndex
+                                && targetDeltaX * targetDeltaX
+                                   + targetDeltaZ * targetDeltaZ < 1f;
+            if (sameIdentity)
+                return progress;
+
+            float distance = HorizontalDistance(
+                position,
+                flight.CargoTouchdownPosition);
+            return new CargoMotionProgress
+            {
+                Active = true,
+                CitizenUnits = flight.CitizenUnits,
+                PrefabIndex = flight.PrefabIndex,
+                Target = flight.CargoTouchdownPosition,
+                InitialHorizontalDistance = distance,
+                BestHorizontalDistance = distance,
+                LastProgressFrame = currentFrame,
+                ObservationCount = 0u,
+                NextLandingSearchFrame = currentFrame,
+                SearchFailureLogged = false
+            };
+        }
+
+        private static float HorizontalDistance(
+            Vector3 first,
+            Vector3 second)
+        {
+            float deltaX = first.x - second.x;
+            float deltaZ = first.z - second.z;
+            return Mathf.Sqrt(deltaX * deltaX + deltaZ * deltaZ);
+        }
+
+        private static void ClearCargoMotionProgress(ushort vehicleId)
+        {
+            if (vehicleId != 0)
+                MotionProgress[vehicleId] = default(CargoMotionProgress);
         }
 
         public static bool TryResolveFlightAltitude(
@@ -1288,35 +1581,17 @@ namespace CityAirMobility
             altitudeOffset = 0f;
             if (_flightAdapter == null)
                 return false;
-            float equivalentCarAltitude =
-                _flightAdapter.GetEquivalentFlightHeight(
-                    vehicleId,
-                    startPosition,
-                    destination);
-            if (FlyingCarCollisionAvoidance.IsCruiseCorridorClear(
-                    startPosition,
-                    destination,
-                    equivalentCarAltitude - 40f))
-            {
-                altitudeOffset = -40f;
-                return true;
-            }
-            if (FlyingCarCollisionAvoidance.IsCruiseCorridorClear(
-                    startPosition,
-                    destination,
-                    equivalentCarAltitude + 40f))
-            {
-                altitudeOffset = 40f;
-                return true;
-            }
-            return false;
+            // Horizontal routing and altitude planning belong to the native
+            // HelicopterAI. CAM supplies no cargo-specific layer or straight-
+            // chord corridor restriction; it owns only the validated launch
+            // and touchdown transitions around that native flight.
+            return true;
         }
 
         public static bool BeginFlight(
             ushort vehicleId,
             ref Vehicle data,
             Vector3 launchPosition,
-            Vector3 destination,
             Vector3 finalTouchdown,
             float altitudeOffset)
         {
@@ -1325,7 +1600,7 @@ namespace CityAirMobility
                 || !FlyingCarFlightRegistry.TryBegin(
                     vehicleId,
                     ref data,
-                    destination,
+                    finalTouchdown,
                     true,
                     altitudeOffset,
                     finalTouchdown))
@@ -1360,12 +1635,11 @@ namespace CityAirMobility
                 _flightAdapter.m_info =
                     AirborneFlightPrimitives.GetTakeoffProfile(
                         data.Info);
-                _flightAdapter.SetCargoDrone(true, altitudeOffset);
                 if (!_flightAdapter.BeginFlight(
                         vehicleId,
                         ref data,
                         launchPosition,
-                        destination))
+                        finalTouchdown))
                 {
                     throw new InvalidOperationException(
                         "Native HelicopterAI declined cargo-drone flight.");
@@ -1383,6 +1657,23 @@ namespace CityAirMobility
                     .ReassertTakeoffAnchorAfterInitialization(
                         vehicleId,
                         ref data);
+                float takeoffAltitude =
+                    _flightAdapter.GetEquivalentFlightHeight(
+                        vehicleId,
+                        launchPosition,
+                        finalTouchdown);
+                if (float.IsNaN(takeoffAltitude)
+                    || float.IsInfinity(takeoffAltitude)
+                    || !FlyingCarFlightRegistry
+                        .SetCargoTakeoffAltitude(
+                            vehicleId,
+                            ref data,
+                            takeoffAltitude))
+                {
+                    throw new InvalidOperationException(
+                        "Native HelicopterAI did not provide a finite"
+                        + " cargo route altitude.");
+                }
                 AirborneFlightPrimitives
                     .CommitPathReplacement(
                         ref data,
@@ -1478,6 +1769,8 @@ namespace CityAirMobility
             {
                 return false;
             }
+            FlyingCarFlight previousFlight;
+            FlyingCarFlightRegistry.TryGet(vehicleId, ref data, out previousFlight);
             bool moved = FlyingCarFlightRegistry.TryApplyCargoTrafficMargin(
                 vehicleId,
                 ref data,
@@ -1487,7 +1780,10 @@ namespace CityAirMobility
                 CityAirMobilityDiagnostics.Advanced(
                     "[CityAirMobility] Cargo vehicle=" + vehicleId
                     + " moved its occupied touchdown to another clear"
-                    + " road margin at the unchanged destination building.");
+                    + " road margin at the unchanged destination building="
+                    + targetBuilding + " from=" + previousFlight.CargoTouchdownPosition
+                    + " to=" + margin
+                    + " controlDisabled=" + !CityAirMobilitySettings.AllowCargoDrones + ".");
             }
             return moved;
         }
@@ -1567,6 +1863,51 @@ namespace CityAirMobility
                 true);
         }
 
+        private static void ReleaseMisbehavingCargoAfterTouchdown(
+            ushort vehicleId,
+            ref Vehicle data)
+        {
+            ushort payload = data.m_transferSize;
+            byte transferType = data.m_transferType;
+            ushort sourceBuilding = data.m_sourceBuilding;
+            ushort targetBuilding = data.m_targetBuilding;
+            Vector3 touchdown = data.GetLastFramePosition();
+            CargoDroneTransaction transaction;
+            if (TryGet(vehicleId, ref data, out transaction))
+            {
+                ReleaseTargetReservation(
+                    vehicleId,
+                    GetLandingBuilding(transaction));
+            }
+
+            FlyingCarFlightRegistry.Clear(vehicleId);
+            ClearCargoMotionProgress(vehicleId);
+            data.m_flags &= ~(Vehicle.Flags.TakingOff
+                              | Vehicle.Flags.Flying
+                              | Vehicle.Flags.Landing
+                              | Vehicle.Flags.Transition);
+            ClearTransaction(vehicleId);
+            AdoptedJourneyTokens[vehicleId] = 0u;
+            ClearBlockedTarget(vehicleId);
+            ClearPendingLaunchPosition(vehicleId);
+            FlyingCarVisuals.ReleaseCargoDrone(vehicleId);
+
+            VehicleManager manager = VehicleManager.instance;
+            if (manager != null)
+                manager.ReleaseVehicle(vehicleId);
+            Debug.LogWarning(
+                "[CityAirMobility] Misbehaving cargo drone completed its"
+                + " controlled recovery touchdown and was released through"
+                + " the native vehicle manager vehicle=" + vehicleId
+                + " source=" + sourceBuilding
+                + " target=" + targetBuilding
+                + " transferType=" + transferType
+                + " payload=" + payload
+                + " touchdown=" + touchdown
+                + "; no cargo arrival was fabricated at the diversion."
+            );
+        }
+
         private static void CompleteDeliveryCore(
             CargoTruckAI cargoAi,
             ushort vehicleId,
@@ -1594,6 +1935,7 @@ namespace CityAirMobility
                 Vector3 touchdownPosition = data.GetLastFramePosition();
                 transaction.DeliveryStarted = true;
                 Transactions[vehicleId] = transaction;
+                ClearCargoMotionProgress(vehicleId);
                 // The authoritative descent is complete. End CAM flight
                 // ownership before entering native cargo arrival so a
                 // legitimate native release is observed as grounded vanilla
@@ -1612,11 +1954,15 @@ namespace CityAirMobility
                 ClearTransaction(vehicleId);
                 ClearPendingLaunchPosition(vehicleId);
                 FlyingCarVisuals.ReleaseCargoDrone(vehicleId);
+                bool continuingFlight =
+                    stillCreated
+                    && CityAirMobilitySettings.AllowCargoDrones
+                    && IsReadyForFlight(ref data);
                 if (stillCreated)
                 {
                     if ((data.m_flags & Vehicle.Flags.Spawned) != 0)
                         data.Unspawn(vehicleId);
-                    if (!CityAirMobilitySettings.AllowCargoDrones)
+                    if (!continuingFlight)
                     {
                         VehicleManager manager = VehicleManager.instance;
                         if (manager != null)
@@ -1625,7 +1971,7 @@ namespace CityAirMobility
                             stillCreated = false;
                         }
                     }
-                    else if (IsReadyForFlight(ref data))
+                    else
                     {
                         SetPendingLaunchPosition(
                             vehicleId,
@@ -1645,6 +1991,10 @@ namespace CityAirMobility
                           + " cargoBefore=" + cargoBefore
                           + " cargoAfter=" + cargoAfter
                           + " vehicleRetained=" + stillCreated
+                          + " continuingFlight=" + continuingFlight
+                          + " retiredBecauseChainComplete="
+                          + (!continuingFlight
+                             && CityAirMobilitySettings.AllowCargoDrones)
                           + " retiredBecauseControlDisabled="
                           + (!CityAirMobilitySettings.AllowCargoDrones)
                           + ".");
@@ -1673,6 +2023,8 @@ namespace CityAirMobility
         {
             if (vehicleId == 0)
                 return;
+            FlyingCarFlightRegistry.ClearReleasedCargoFlight(vehicleId);
+            ClearCargoMotionProgress(vehicleId);
             PendingLoadedCargoStates[vehicleId] =
                 default(PendingLoadedCargoState);
             VehicleManager manager = VehicleManager.instance;
@@ -1825,7 +2177,9 @@ namespace CityAirMobility
                 Increment(ref _adoptRejectLaunch);
                 return false;
             }
-            float distance = Vector3.Distance(launchPosition, destination);
+            float distance = Vector3.Distance(
+                launchPosition,
+                finalTouchdown);
             float altitudeOffset;
             uint token = CreateJourneyToken(ref data);
             if (continuingFlight
@@ -1873,10 +2227,10 @@ namespace CityAirMobility
             if (!TryResolveFlightAltitude(
                     vehicleId,
                     launchPosition,
-                    destination,
+                    finalTouchdown,
                     out altitudeOffset))
             {
-                Increment(ref _adoptRejectCorridor);
+                Increment(ref _adoptRejectFlightRuntime);
                 return false;
             }
 
@@ -1898,7 +2252,6 @@ namespace CityAirMobility
                     vehicleId,
                     ref data,
                     launchPosition,
-                    destination,
                     finalTouchdown,
                     altitudeOffset))
             {
@@ -1952,7 +2305,7 @@ namespace CityAirMobility
             _adoptRejectLaunch = 0;
             _adoptRejectDistance = 0;
             _adoptRejectLaunchColumn = 0;
-            _adoptRejectCorridor = 0;
+            _adoptRejectFlightRuntime = 0;
             _adoptRejectDuplicate = 0;
             _adoptRejectBeginFlight = 0;
         }
@@ -2312,12 +2665,11 @@ namespace CityAirMobility
                 | Vehicle.Flags.Flying
                 | Vehicle.Flags.Landing
                 | Vehicle.Flags.Arriving;
-            bool outbound = data.m_targetBuilding != 0
-                            && data.m_transferSize >= 1;
             return (data.m_flags & Vehicle.Flags.Created) != 0
                    && CargoDronePrefab.IsDedicated(data.Info)
                    && data.m_sourceBuilding != 0
-                   && (outbound || IsReturningToSource(ref data))
+                   && data.m_targetBuilding != 0
+                   && data.m_transferSize >= 1
                    && data.m_transferSize
                       <= CargoDronePrefab.MaximumAcceptedNativeLoad
                    && data.m_leadingVehicle == 0

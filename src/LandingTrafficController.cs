@@ -25,7 +25,10 @@ namespace CityAirMobility
             // stable-clearance observation and local FIFO exclusion are the
             // safety boundary; ATC cannot reverse a committed descent.
             if (flight.VerticalLandingCommitted)
+            {
+                FlyingCarFlightRegistry.RecordLandingWaitReason(vehicleId, "committed");
                 return true;
+            }
 
             FlyingCarFlightRegistry.EnsureLandingQueueArrival(
                 vehicleId,
@@ -33,20 +36,31 @@ namespace CityAirMobility
             bool ownsTurn = FlyingCarFlightRegistry.HasLandingQueuePriority(
                 vehicleId,
                 ref data);
+            // Another arrival's turn is not evidence that our terminal is
+            // occupied. Keep FIFO order and the relocation budget intact.
+            if (!ownsTurn)
+            {
+                FlyingCarFlightRegistry.RecordLandingWaitReason(vehicleId, "fifo");
+                FlyingCarFlightRegistry.SetLandingClearanceWait(
+                    vehicleId,
+                    ref data,
+                    true);
+                AirborneFlightPrimitives.HoldForLandingClearance(
+                    vehicleId,
+                    ref data);
+                return false;
+            }
+
             Quaternion clearLandingYaw = Quaternion.identity;
-            bool surfaceClear = ownsTurn
-                                && AirborneFlightPrimitives
+            bool surfaceClear = AirborneFlightPrimitives
                                     .TryResolveClearLandingYaw(
                                         vehicleId,
                                         ref data,
                                         landingPosition,
-                                        out clearLandingYaw)
-                                && AirborneFlightPrimitives
-                                    .IsFinalDescentAreaClear(
-                                        vehicleId,
-                                        landingPosition);
+                                        out clearLandingYaw);
             if (!surfaceClear)
             {
+                FlyingCarFlightRegistry.RecordLandingWaitReason(vehicleId, "surface-occupied");
                 FlyingCarFlightRegistry.SetLandingClearanceWait(
                     vehicleId,
                     ref data,
@@ -55,6 +69,7 @@ namespace CityAirMobility
                     vehicleId,
                     ref data);
                 bool moved = flight.IsCargoDrone
+                             && !flight.CargoAbortAfterTouchdown
                     ? CargoDroneController.TryMoveLandingToRoadMargin(
                         vehicleId,
                         ref data)
@@ -73,16 +88,35 @@ namespace CityAirMobility
                 return false;
             }
 
-            if (!FlyingCarFlightRegistry.HasStableLandingClearance(
+            // A neighbouring committed descent is likewise temporary
+            // serialization, not an occupied road margin to replace.
+            if (!AirborneFlightPrimitives.IsFinalDescentAreaClear(
                     vehicleId,
-                    ref data))
+                    landingPosition))
             {
+                FlyingCarFlightRegistry.RecordLandingWaitReason(vehicleId, "neighbour-descent");
+                FlyingCarFlightRegistry.SetLandingClearanceWait(
+                    vehicleId,
+                    ref data,
+                    true);
                 AirborneFlightPrimitives.HoldForLandingClearance(
                     vehicleId,
                     ref data);
                 return false;
             }
 
+            if (!FlyingCarFlightRegistry.HasStableLandingClearance(
+                    vehicleId,
+                    ref data))
+            {
+                FlyingCarFlightRegistry.RecordLandingWaitReason(vehicleId, "stable-clearance-window");
+                AirborneFlightPrimitives.HoldForLandingClearance(
+                    vehicleId,
+                    ref data);
+                return false;
+            }
+
+            FlyingCarFlightRegistry.RecordLandingWaitReason(vehicleId, "admitted");
             AirborneFlightPrimitives.ApplyLandingYawAtColumn(
                 ref data,
                 landingPosition,
